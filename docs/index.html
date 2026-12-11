@@ -238,7 +238,7 @@
     <div class="dept" id="deptLabel"></div>
     <div class="header-right">
       <button id="backBtn" style="display:none">&larr; Back</button>
-      <span class="version" id="appVersion">v1.118.0</span>
+      <span class="version" id="appVersion">v1.118.1</span>
     </div>
   </header>
   <div class="tabbar" id="tabbar">
@@ -7153,7 +7153,7 @@
           : '<div id="lbPreview" style="margin:4px 0 12px;font-size:16px">' + lbPreviewHtml() + '</div>') +
         '<button class="btn success" id="lbCoilPrint" style="width:100%;padding:14px;font-size:17px"' + (nx && rg && !rg.over ? '' : ' disabled') + '>' +
           '🖨️ Print ' + esc(rg ? rg.n : lb.count) + ' label' + (rg && rg.n === 1 ? '' : 's') + '</button>' +
-        '<div class="sub" style="margin-top:8px">Stick them on in order as the skids come off. Throw away the ones you don&rsquo;t use &mdash; their numbers are never printed again.</div>' +
+        '<div class="sub" style="margin-top:8px">They print last number first, so rolled up the strip starts with the lowest number. Stick them on in order as the skids come off. Throw away the ones you don&rsquo;t use &mdash; their numbers are never printed again.</div>' +
       '</div>';
       if (nx && nx.batches.length) {
         html += '<div class="card"><h3 style="margin-top:0;font-size:15px">Already printed for Coil Line ' + lb.line + ' that day</h3>' +
@@ -7217,7 +7217,8 @@
   }
   function lbCoilItems(tickets, line, date) {
     var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date || ''), day = m ? Number(m[2]) + '/' + Number(m[3]) + '/' + m[1].slice(2) : '';
-    return (tickets || []).map(function (t) { return { code: t, big: t, small: 'Coil Line ' + line + (day ? ' · ' + day : '') }; });
+    // Printed last number first: rolled up, the strip starts with the lowest number on the outside.
+    return (tickets || []).slice().reverse().map(function (t) { return { code: t, big: t, small: 'Coil Line ' + line + (day ? ' · ' + day : '') }; });
   }
 
   // ----- Tickets already made -----

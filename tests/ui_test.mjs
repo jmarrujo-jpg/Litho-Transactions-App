@@ -2869,6 +2869,7 @@ const base = {
   let pr = await page.evaluate(() => window.__prints[0]);
   ok('labels: one Dymo-sized page per number, each with a Data Matrix', (pr.match(/class="dl"/g) || []).length === 3 && (pr.match(/<svg/g) || []).length === 3 &&
     /size: 3\.5in 1\.125in/.test(pr) && pr.includes('121126-206') && pr.includes('121126-208') && pr.includes('Coil Line 2'), pr.slice(0, 400));
+  ok('labels: coil line labels print last number first (rolled up, the lowest is on the outside)', pr.indexOf('121126-208') < pr.indexOf('121126-207') && pr.indexOf('121126-207') < pr.indexOf('121126-206'));
   await page.waitForFunction(() => document.getElementById('lbPreview'));
   ok('labels: checks the next number again after printing', calls.filter((c) => c.fn === 'getCoilLabelNext').length === 2);
   await page.fill('#lbCount', '99');
@@ -2876,6 +2877,7 @@ const base = {
   await page.click('[data-lbagain="0"]');
   pr = await page.evaluate(() => window.__prints[1]);
   ok('labels: Print again prints the same batch without taking new numbers', pr && (pr.match(/class="dl"/g) || []).length === 2 && pr.includes('121126-191') && calls.filter((c) => c.fn === 'printCoilLabels').length === 1);
+  ok('labels: Print again is last number first too', pr.indexOf('121126-191') < pr.indexOf('121126-190'));
 
   await page.click('[data-lbtab="tickets"]'); await page.waitForSelector('#lbRowSel');
   const opts = await page.$$eval('#lbRowSel option', (os) => os.map((o) => o.textContent));
