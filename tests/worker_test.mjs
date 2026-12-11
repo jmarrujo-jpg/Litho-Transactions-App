@@ -1990,5 +1990,44 @@ await concurrency(envBase, 'in-worker lock');
   ok('seamer: new ids keep counting up', e.ok && e.result.entry.id === 'SE-00013', e.result && e.result.entry);
 }
 
+// ---- Coil line labels: the next numbers per line + day, never printed twice ----
+{
+  const f = makeFake({ [SID]: {
+    'Steel Tickets': [MASTER_H,
+      skid('121126-100', 'SKD-000001', 'Current', 900, 4000),
+      skid('121126-101', 'SKD-000002', 'Current', 900, 4000),
+      skid('121126-205', 'SKD-000003', 'Current', 900, 4000),
+      skid('121026-150', 'SKD-000004', 'Current', 900, 4000),
+    ],
+    'Transactions': [TX_H], 'Litho Jobs': [JOBS_H],
+  } });
+  globalThis.fetch = f.fetchImpl;
+  const n0 = await call('getCoilLabelNext', [1, '2026-12-11']);
+  ok('labels: next on line 1 follows the coil line tickets already made that day', n0.ok && n0.result.next === '121126-102' && n0.result.lastUsed === '121126-101' && n0.result.batches.length === 0 && n0.result.left === 98, n0);
+  const bad = await call('getCoilLabelNext', [3, '2026-12-11']);
+  ok('labels: only coil line 1 or 2', !bad.ok && /line 1 or 2/.test(bad.error), bad);
+  const p1 = await call('printCoilLabels', ['Line 1', '2026-12-11', 5, 'Joel', 'op-lab1']);
+  ok('labels: a batch takes the next numbers', p1.ok && p1.result.tickets.join() === '121126-102,121126-103,121126-104,121126-105,121126-106' && p1.result.first === '121126-102' && p1.result.last === '121126-106', p1);
+  const rows1 = f.rows(SID, 'Label Prints');
+  ok('labels: the batch is remembered on Label Prints', rows1.length === 1 && rows1[0]['Date'] === '2026-12-11' && String(rows1[0]['Coil Line']) === '1' && rows1[0]['First'] === '121126-102' && rows1[0]['Last'] === '121126-106' && String(rows1[0]['Count']) === '5' && rows1[0]['Printed By'] === 'Joel', rows1);
+  const p1b = await call('printCoilLabels', [1, '2026-12-11', 5, 'Joel', 'op-lab1']);
+  ok('labels: a retry gives the same numbers and adds nothing', p1b.ok && p1b.result.duplicate && p1b.result.tickets.join() === p1.result.tickets.join() && f.rows(SID, 'Label Prints').length === 1, p1b);
+  const p2 = await call('printCoilLabels', [1, '2026-12-11', 3, 'Joel', 'op-lab2']);
+  ok('labels: a second batch carries on after the first, even though none were used yet', p2.ok && p2.result.tickets.join() === '121126-107,121126-108,121126-109', p2);
+  const l2 = await call('printCoilLabels', [2, '2026-12-11', 2, 'Joel', 'op-lab3']);
+  ok('labels: line 2 counts in the 200s, after its own tickets', l2.ok && l2.result.tickets.join() === '121126-206,121126-207', l2);
+  const other = await call('printCoilLabels', [1, '2026-12-12', 2, 'Joel', 'op-lab4']);
+  ok('labels: a new day starts at -100', other.ok && other.result.tickets.join() === '121226-100,121226-101', other);
+  const n1 = await call('getCoilLabelNext', [1, '2026-12-11']);
+  ok('labels: the day shows both batches with their numbers', n1.ok && n1.result.next === '121126-110' && n1.result.batches.length === 2 &&
+    n1.result.batches[0].tickets.length === 5 && n1.result.batches[1].tickets.join() === '121126-107,121126-108,121126-109' && n1.result.left === 90, n1);
+  const tooMany = await call('printCoilLabels', [1, '2026-12-11', 91, 'Joel', 'op-lab5']);
+  ok('labels: refused past -199 (says how many are left)', !tooMany.ok && /only has 90 numbers left/.test(tooMany.error) && f.rows(SID, 'Label Prints').length === 4, tooMany);
+  const zero = await call('printCoilLabels', [1, '2026-12-11', 0, 'Joel', 'op-lab6']);
+  ok('labels: at least one', !zero.ok && /between 1 and 99/.test(zero.error), zero);
+  const cut = await call('cutCoil', ['SKD-000004', '2026-12-11', 1, [{ weight: 1000, qty: 100 }], 'used', 'op-cut-lab']);
+  ok('labels: the coil line report still numbers by its own count (-102 = the first label printed)', cut.ok && f.rows(SID, 'Steel Tickets').some((r) => r['Ticket'] === '121126-102'), cut);
+}
+
 console.log((fail ? '✗' : '✓') + ' worker_test: ' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

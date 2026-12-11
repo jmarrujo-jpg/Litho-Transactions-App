@@ -238,7 +238,7 @@
     <div class="dept" id="deptLabel"></div>
     <div class="header-right">
       <button id="backBtn" style="display:none">&larr; Back</button>
-      <span class="version" id="appVersion">v1.117.0</span>
+      <span class="version" id="appVersion">v1.118.0</span>
     </div>
   </header>
   <div class="tabbar" id="tabbar">
@@ -2030,7 +2030,8 @@
       case 'materialsSetup': openMtList(); return;
       case 'materialsAdd': openMtLots(); return;
       case 'databaseEdit': dbEditDone(); return;
-      case 'accessExport': openDatabase(); return;   // row editor -> database home (or the Master sheet it came from)
+      case 'accessExport': openDatabase(); return;
+      case 'labels': openDatabase(); return;   // barcode labels -> database home   // row editor -> database home (or the Master sheet it came from)
       default: renderLanding(); return;
     }
   };
@@ -3876,6 +3877,11 @@
       '<div class="sub" id="dbCount" style="margin:8px 0"></div>' +
       '<div id="dbTableBox" style="overflow-x:auto;-webkit-overflow-scrolling:touch"></div>') +
       '<div class="card" style="margin-top:16px">' +
+        '<h3 style="margin-top:0;font-size:15px">Barcode labels (Dymo)</h3>' +
+        '<div class="sub" style="margin-bottom:10px">Labels for the coil line before it runs, or for tickets already made &mdash; a whole row at a time.</div>' +
+        '<button class="btn" id="dbLabelsBtn" style="width:100%">🏷️ Barcode labels</button>' +
+      '</div>' +
+      '<div class="card" style="margin-top:16px">' +
         '<h3 style="margin-top:0;font-size:15px">Copy new tickets for Access</h3>' +
         '<div class="sub" style="margin-bottom:10px">The tickets not in Access yet, laid out in Access\u2019s columns. Copy, paste into Access, then mark them sent.</div>' +
         '<button class="btn" id="dbAccessBtn" style="width:100%">📋 Copy new tickets for Access</button>' +
@@ -3905,6 +3911,7 @@
     document.getElementById('dbImportBtn').onclick = dbFreshImport;
     document.getElementById('dbSnapshotBtn').onclick = dbRunSnapshot;
     document.getElementById('dbAccessBtn').onclick = openAccessExport;
+    document.getElementById('dbLabelsBtn').onclick = openLabels;
     if (isMaster) { renderMasterSheet(); return; }
     if (isRcv) { renderReceivers(); return; }
     if (isMf) { renderMasterFile(); return; }
@@ -7058,6 +7065,303 @@
     };
     if (document.getElementById('accSent')) document.getElementById('accSent').onclick = function () { mark(false); };
     if (document.getElementById('accSkip')) document.getElementById('accSkip').onclick = function () { mark(true); };
+  }
+
+  // ---------------- Barcode labels (Dymo 1-1/8" x 3-1/2") ----------------
+  // Printed on the office computer the Dymo is plugged into, through the browser's own Print box
+  // (one label = one page). Two kinds:
+  //  - Coil line: the next ticket numbers that line gets on that day, printed before it runs. The
+  //    Worker remembers every batch (Label Prints tab), so a number is never printed twice; labels
+  //    the line doesn't use are thrown away. The coil line report numbers its skids by the same count.
+  //  - Tickets already made: a whole Row at a time (every ticket on it), or picked one by one.
+  // Each label holds a Data Matrix of just the ticket number (what every scan box looks for) and
+  // the number in big type.
+  var LB_STATUSES = ['Current', 'WIP', 'Pending', 'Cut'];   // skids still on the floor (they have a Row)
+  var lb = { tab: 'coil', line: 0, date: '', count: 20, next: null, nextErr: '', list: [], off: {}, search: '' };
+
+  function openLabels() {
+    if (!FULL_APP) { renderLanding(); return; }
+    state.view = 'labels';
+    nextViewToken();
+    showTabbar(false); showBack(true); setDept('Barcode labels');
+    lb.line = 0; lb.next = null; lb.nextErr = '';   // the coil line is asked every time
+    if (!lb.date) lb.date = todayStr();
+    renderLabels();
+    ensureAllCache(function () { if (state.view === 'labels' && lb.tab === 'tickets') renderLbTickets(); });
+  }
+
+  function renderLabels() {
+    var view = document.getElementById('view');
+    if (!view) return;
+    view.innerHTML =
+      '<div class="tabbar" id="lbTabs">' +
+        '<button data-lbtab="coil"' + (lb.tab === 'coil' ? ' class="active"' : '') + '>Coil line labels</button>' +
+        '<button data-lbtab="tickets"' + (lb.tab === 'tickets' ? ' class="active"' : '') + '>Tickets already made</button>' +
+      '</div>' +
+      '<div id="lbBody"></div>' +
+      '<details class="card" style="margin-top:16px"><summary style="cursor:pointer;font-weight:600">First time printing on the Dymo?</summary>' +
+        '<div class="sub" style="margin-top:8px;line-height:1.6">In the Print box that opens:<br>' +
+          '&bull; <b>Destination / Printer:</b> your DYMO LabelWriter<br>' +
+          '&bull; <b>More settings &rarr; Paper size:</b> 30252 Address (1-1/8&Prime; &times; 3-1/2&Prime;)<br>' +
+          '&bull; <b>Margins:</b> None &nbsp; &bull; <b>Scale:</b> Default (100)<br>' +
+          'Every label is one page. Chrome and Edge remember these next time.</div>' +
+        '<button class="btn secondary" id="lbTest" style="margin-top:10px">🖨️ Print 1 test label</button>' +
+      '</details>';
+    Array.prototype.forEach.call(view.querySelectorAll('[data-lbtab]'), function (b) {
+      b.onclick = function () { lb.tab = b.getAttribute('data-lbtab'); renderLabels(); };
+    });
+    document.getElementById('lbTest').onclick = function () {
+      printDymoLabels([{ code: 'TEST', big: 'TEST LABEL', small: 'Check it sits in the middle of the label' }]);
+    };
+    if (lb.tab === 'coil') renderLbCoil(); else renderLbTickets();
+  }
+
+  // ----- Coil line labels -----
+  function lbSeqText(t) { var m = /-(\d+)$/.exec(String(t || '')); return m ? '-' + m[1] : String(t || ''); }
+  function lbCoilRange() {   // the numbers the next print would take
+    if (!lb.next) return null;
+    var m = /^(.*-)(\d)(\d+)$/.exec(lb.next.next), n = Math.max(1, parseInt(lb.count, 10) || 0);
+    if (!m) return null;
+    var lastSeq = parseInt(m[3], 10) + n - 1;
+    return { first: lb.next.next, last: m[1] + m[2] + (lastSeq < 10 ? '0' + lastSeq : String(lastSeq)), n: n, over: n > lb.next.left };
+  }
+  function lbPreviewHtml() {
+    var rg = lbCoilRange(), nx = lb.next;
+    if (!rg || !nx) return '';
+    return (!rg.over ? 'Prints <b>' + esc(rg.first) + '</b> to <b>' + esc(rg.last) + '</b>'
+        : '<span style="color:var(--danger,#b00020)">Only ' + nx.left + ' number' + (nx.left === 1 ? '' : 's') + ' left on Coil Line ' + lb.line + ' that day.</span>') +
+      (nx.lastUsed ? '<div class="sub">Last ticket the coil line report made that day: ' + esc(nx.lastUsed) + '</div>' : '');
+  }
+  function renderLbCoil() {
+    var body = document.getElementById('lbBody');
+    if (!body) return;
+    var lineBtn = function (n) {
+      return '<button class="btn' + (lb.line === n ? '' : ' secondary') + '" data-lbline="' + n + '" style="flex:1;padding:22px;font-size:19px">' +
+        'Coil Line ' + n + '<div style="font-size:13px;font-weight:400;margin-top:4px">numbers -' + n + '00, -' + n + '01 &hellip;</div></button>';
+    };
+    var html = '<div class="card"><h3 style="margin-top:0">Which coil line?</h3>' +
+      '<div class="row" style="gap:12px">' + lineBtn(1) + lineBtn(2) + '</div></div>';
+    if (lb.line) {
+      var rg = lbCoilRange(), nx = lb.next;
+      html += '<div class="card">' +
+        '<div class="row" style="align-items:flex-end;gap:12px">' +
+          '<div class="field" style="flex:1"><label>Day the coil line runs</label><input type="date" id="lbDate" value="' + esc(lb.date) + '"></div>' +
+          '<div class="field" style="flex:1"><label>How many labels</label><input type="number" inputmode="numeric" id="lbCount" min="1" max="99" value="' + esc(lb.count) + '"></div>' +
+        '</div>' +
+        (lb.nextErr ? '<div class="sub" style="color:var(--danger,#b00020)">Could not check the numbers: ' + esc(lb.nextErr) + '</div>'
+          : !nx ? '<div class="loading">Checking the next number&hellip;</div>'
+          : '<div id="lbPreview" style="margin:4px 0 12px;font-size:16px">' + lbPreviewHtml() + '</div>') +
+        '<button class="btn success" id="lbCoilPrint" style="width:100%;padding:14px;font-size:17px"' + (nx && rg && !rg.over ? '' : ' disabled') + '>' +
+          '🖨️ Print ' + esc(rg ? rg.n : lb.count) + ' label' + (rg && rg.n === 1 ? '' : 's') + '</button>' +
+        '<div class="sub" style="margin-top:8px">Stick them on in order as the skids come off. Throw away the ones you don&rsquo;t use &mdash; their numbers are never printed again.</div>' +
+      '</div>';
+      if (nx && nx.batches.length) {
+        html += '<div class="card"><h3 style="margin-top:0;font-size:15px">Already printed for Coil Line ' + lb.line + ' that day</h3>' +
+          nx.batches.map(function (b, i) {
+            return '<div class="queue-item" style="padding:6px 0"><div style="min-width:0"><span class="ticket-id" style="font-size:15px">' + esc(b.first) + ' &ndash; ' + esc(lbSeqText(b.last)) + '</span>' +
+              ' <span class="sub">' + b.count + ' label' + (b.count === 1 ? '' : 's') + (b.by ? ' &middot; ' + esc(b.by) : '') + (b.at ? ' &middot; ' + esc(String(b.at).slice(11, 16)) : '') + '</span></div>' +
+              '<button class="btn secondary" style="padding:6px 10px;font-size:13px" data-lbagain="' + i + '">Print again</button></div>';
+          }).join('') +
+          '<div class="sub" style="margin-top:6px">Print again only if a batch came out wrong &mdash; it prints the same numbers.</div></div>';
+      }
+    }
+    body.innerHTML = html;
+    Array.prototype.forEach.call(body.querySelectorAll('[data-lbline]'), function (b) {
+      b.onclick = function () { lb.line = Number(b.getAttribute('data-lbline')); lbLoadNext(); };
+    });
+    if (!lb.line) return;
+    var dateEl = document.getElementById('lbDate'), countEl = document.getElementById('lbCount');
+    dateEl.onchange = function () { lb.date = dateEl.value || todayStr(); lbLoadNext(); };
+    countEl.oninput = function () {
+      lb.count = countEl.value;
+      var rg = lbCoilRange(), pv = document.getElementById('lbPreview'), btn = document.getElementById('lbCoilPrint');
+      if (!rg || !pv) return;
+      pv.innerHTML = lbPreviewHtml();
+      btn.disabled = rg.over;
+      btn.textContent = '🖨️ Print ' + rg.n + ' label' + (rg.n === 1 ? '' : 's');
+    };
+    var printBtn = document.getElementById('lbCoilPrint');
+    printBtn.onclick = function () {
+      var n = parseInt(lb.count, 10);
+      if (!(n >= 1 && n <= 99)) { toast('Print between 1 and 99 labels'); return; }
+      printBtn.disabled = true; printBtn.textContent = 'Getting the numbers…';
+      var line = lb.line, date = lb.date;
+      runMutation('printCoilLabels', [line, date, n, lastOperator || '', newOpId()],
+        function (r) {
+          printDymoLabels(lbCoilItems(r.tickets, line, date));
+          if (state.view === 'labels') lbLoadNext();
+        },
+        function (err) {
+          showModal({ title: 'Could not print', message: err.message, confirmText: 'OK' });
+          if (state.view === 'labels') lbLoadNext();
+        });
+    };
+    Array.prototype.forEach.call(body.querySelectorAll('[data-lbagain]'), function (b) {
+      b.onclick = function () {
+        var bt = lb.next.batches[Number(b.getAttribute('data-lbagain'))];
+        if (bt) printDymoLabels(lbCoilItems(bt.tickets, lb.line, lb.date));
+      };
+    });
+  }
+  function lbLoadNext() {
+    lb.next = null; lb.nextErr = '';
+    renderLbCoil();
+    var want = lb.line + '|' + lb.date;
+    google.script.run.withSuccessHandler(function (r) {
+      if (state.view !== 'labels' || lb.line + '|' + lb.date !== want) return;
+      lb.next = r; renderLbCoil();
+    }).withFailureHandler(function (err) {
+      if (state.view !== 'labels' || lb.line + '|' + lb.date !== want) return;
+      lb.nextErr = err.message; renderLbCoil();
+    }).getCoilLabelNext(lb.line, lb.date);
+  }
+  function lbCoilItems(tickets, line, date) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date || ''), day = m ? Number(m[2]) + '/' + Number(m[3]) + '/' + m[1].slice(2) : '';
+    return (tickets || []).map(function (t) { return { code: t, big: t, small: 'Coil Line ' + line + (day ? ' · ' + day : '') }; });
+  }
+
+  // ----- Tickets already made -----
+  function lbFloor() { return allCache.filter(function (t) { return LB_STATUSES.indexOf(t.status) !== -1; }); }
+  function lbRows() {
+    var seen = {};
+    lbFloor().forEach(function (t) { var r = String(t.row == null ? '' : t.row).trim(); if (r) seen[r] = (seen[r] || 0) + 1; });
+    return Object.keys(seen).sort(function (a, b) { return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }); })
+      .map(function (r) { return { row: r, n: seen[r] }; });
+  }
+  function lbAdd(list) {
+    var have = {};
+    lb.list.forEach(function (t) { have[t.skidId] = 1; });
+    var added = 0;
+    list.forEach(function (t) { if (!have[t.skidId]) { lb.list.push(t); have[t.skidId] = 1; added++; } });
+    return added;
+  }
+  function lbDigits(v) { return String(v || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
+  function lbMatches(term) {
+    var lc = String(term || '').trim().toLowerCase(), dg = lbDigits(term);
+    if (!lc) return [];
+    return allCache.filter(function (t) {
+      if (t.status === 'Used' || t.status === 'In Production') return false;
+      return String(t.ticket || '').toLowerCase().indexOf(lc) !== -1 || String(t.skidId || '').toLowerCase().indexOf(lc) !== -1 ||
+        (dg && lbDigits(t.ticket).indexOf(dg) !== -1);
+    }).slice(0, 12);
+  }
+  function lbSmall(t) {
+    var r = String(t.row == null ? '' : t.row).trim();
+    return [r ? 'Row ' + r : '', t.bw ? t.bw + '#' : '', (t.width && t.length) ? t.width + ' x ' + t.length : '', t.endUse || '']
+      .filter(Boolean).join(' · ');
+  }
+  function renderLbTickets() {
+    var body = document.getElementById('lbBody');
+    if (!body) return;
+    var rows = lbRows();
+    var picked = lb.list.filter(function (t) { return !lb.off[t.skidId]; }).length;
+    body.innerHTML =
+      '<div class="card"><h3 style="margin-top:0">Print a whole row</h3>' +
+        (allCache.length ? '<div class="row" style="align-items:flex-end;gap:8px"><div class="field" style="flex:1;margin:0"><label>Row</label><select id="lbRowSel">' +
+          '<option value="">Pick a row&hellip;</option>' + rows.map(function (r) { return '<option value="' + esc(r.row) + '">Row ' + esc(r.row) + ' (' + r.n + ' ticket' + (r.n === 1 ? '' : 's') + ')</option>'; }).join('') +
+          '</select></div></div><div class="sub" style="margin-top:6px">Every ticket on the row goes on the list below.</div>'
+          : '<div class="loading">Loading the tickets&hellip;</div>') +
+      '</div>' +
+      '<div class="card"><h3 style="margin-top:0;font-size:15px">Or add tickets one at a time</h3>' +
+        '<input id="lbSearch" placeholder="Type a ticket number&hellip;" autocomplete="off" value="' + esc(lb.search) + '">' +
+        '<div id="lbFound" style="margin-top:8px"></div></div>' +
+      '<div class="card"><div class="row" style="align-items:center;justify-content:space-between">' +
+          '<h3 style="margin:0;font-size:15px">Labels to print (' + picked + ')</h3>' +
+          (lb.list.length ? '<button class="btn secondary" id="lbClear" style="padding:6px 12px;font-size:13px">Clear list</button>' : '') +
+        '</div>' +
+        '<div id="lbList" style="margin-top:8px">' + (lb.list.length ? lb.list.map(function (t) {
+          return '<label class="queue-item" style="padding:6px 0;cursor:pointer;gap:10px;justify-content:flex-start">' +
+            '<input type="checkbox" data-lbon="' + esc(t.skidId) + '"' + (lb.off[t.skidId] ? '' : ' checked') + ' style="width:20px;height:20px;flex:none">' +
+            '<span style="min-width:0;flex:1"><span class="ticket-id" style="font-size:15px">' + esc(t.ticket || t.skidId) + '</span> ' +
+              '<span class="badge ' + badgeClassFor(t.status) + '">' + esc(t.status) + '</span>' +
+              '<div class="sub">' + esc(lbSmall(t)) + '</div></span></label>';
+        }).join('') : '<div class="sub">Nothing yet. Pick a row or add tickets above.</div>') + '</div>' +
+        '<button class="btn success" id="lbTicketPrint" style="width:100%;padding:14px;font-size:17px;margin-top:12px"' + (picked ? '' : ' disabled') + '>' +
+          '🖨️ Print ' + picked + ' label' + (picked === 1 ? '' : 's') + '</button>' +
+      '</div>';
+    var sel = document.getElementById('lbRowSel');
+    if (sel) sel.onchange = function () {
+      var r = sel.value;
+      if (!r) return;
+      var onRow = lbFloor().filter(function (t) { return String(t.row == null ? '' : t.row).trim() === r; })
+        .sort(function (a, b) { return String(a.ticket || '').localeCompare(String(b.ticket || ''), undefined, { numeric: true }); });
+      var n = lbAdd(onRow);
+      toast(n ? 'Added ' + n + ' ticket' + (n === 1 ? '' : 's') + ' from Row ' + r : 'Row ' + r + ' is already on the list');
+      renderLbTickets();
+    };
+    var search = document.getElementById('lbSearch');
+    function showFound() {
+      var box = document.getElementById('lbFound');
+      if (!box) return;
+      var term = search.value.trim();
+      if (!term) { box.innerHTML = ''; return; }
+      var hits = lbMatches(term);
+      box.innerHTML = hits.length ? hits.map(function (t) {
+        return '<div class="queue-item" style="padding:6px 0"><div style="min-width:0"><span class="ticket-id" style="font-size:15px">' + esc(t.ticket || t.skidId) + '</span> ' +
+          '<span class="badge ' + badgeClassFor(t.status) + '">' + esc(t.status) + '</span><div class="sub">' + esc(lbSmall(t)) + '</div></div>' +
+          '<button class="btn" style="padding:6px 12px" data-lbadd="' + esc(t.skidId) + '">+ Add</button></div>';
+      }).join('') : '<div class="sub">No ticket matches.</div>';
+      Array.prototype.forEach.call(box.querySelectorAll('[data-lbadd]'), function (b) {
+        b.onclick = function () {
+          var t = allCache.filter(function (x) { return x.skidId === b.getAttribute('data-lbadd'); })[0];
+          if (t) { lbAdd([t]); delete lb.off[t.skidId]; }
+          lb.search = ''; renderLbTickets();
+          var si = document.getElementById('lbSearch'); if (si) si.focus();
+        };
+      });
+    }
+    search.oninput = function () { lb.search = search.value; showFound(); };
+    search.onkeydown = function (e) {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      var lc = search.value.trim().toLowerCase(), hits = lbMatches(lc);
+      var exact = hits.filter(function (t) { return String(t.ticket || '').toLowerCase() === lc || lbDigits(t.ticket) === lbDigits(lc); });
+      var one = exact.length === 1 ? exact[0] : (hits.length === 1 ? hits[0] : null);
+      if (!one) return;
+      lbAdd([one]); delete lb.off[one.skidId];
+      lb.search = ''; renderLbTickets();
+      var si = document.getElementById('lbSearch'); if (si) si.focus();
+    };
+    showFound();
+    Array.prototype.forEach.call(body.querySelectorAll('[data-lbon]'), function (cb) {
+      cb.onchange = function () {
+        var id = cb.getAttribute('data-lbon');
+        if (cb.checked) delete lb.off[id]; else lb.off[id] = true;
+        renderLbTickets();
+      };
+    });
+    var clr = document.getElementById('lbClear');
+    if (clr) clr.onclick = function () { lb.list = []; lb.off = {}; renderLbTickets(); };
+    document.getElementById('lbTicketPrint').onclick = function () {
+      var items = lb.list.filter(function (t) { return !lb.off[t.skidId]; })
+        .map(function (t) { return { code: t.ticket || t.skidId, big: t.ticket || t.skidId, small: lbSmall(t) }; });
+      if (items.length) printDymoLabels(items);
+    };
+  }
+
+  // One page per label, sized to the Dymo label. items: [{ code (what the Data Matrix holds), big, small }]
+  function printDymoLabels(items) {
+    var css = '<style>@media print {' +
+      '@page { size: 3.5in 1.125in; margin: 0; }' +
+      '#printArea .dl { width: 3.5in; height: 1.125in; box-sizing: border-box; padding: 0.06in 0.12in; display: flex; align-items: center; gap: 0.12in;' +
+        ' overflow: hidden; color: #000; background: #fff; font-family: Arial, Helvetica, sans-serif; break-after: page; page-break-after: always; }' +
+      '#printArea .dl:last-child { break-after: auto; page-break-after: auto; }' +
+      '#printArea .dl .dm { flex: none; width: 0.98in; height: 0.98in; }' +
+      '#printArea .dl .dm svg { width: 0.98in; height: 0.98in; display: block; }' +
+      '#printArea .dl .tx { min-width: 0; flex: 1; }' +
+      '#printArea .dl .big { font-weight: bold; line-height: 1; white-space: nowrap; }' +
+      '#printArea .dl .small { font-size: 8pt; margin-top: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }' +
+      '}</style>';
+    var html = items.map(function (it) {
+      var dm = '';
+      try { dm = dataMatrixSVG(String(it.code), 4, 2); } catch (e) { dm = ''; }
+      var big = String(it.big || '');
+      return '<div class="dl"><div class="dm">' + dm + '</div><div class="tx">' +
+        '<div class="big" style="font-size:' + (big.length > 11 ? 15 : 22) + 'pt">' + esc(big) + '</div>' +
+        (it.small ? '<div class="small">' + esc(it.small) + '</div>' : '') + '</div></div>';
+    }).join('');
+    document.getElementById('printArea').innerHTML = css + html;
+    window.print();
   }
 
   // ---------------- Ticket history panel (Database + Reports) ----------------

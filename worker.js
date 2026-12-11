@@ -32,6 +32,9 @@ const JOBS = 'Litho Jobs';
 const RATE = 'Litho Rate Table';
 const PRODUCTION = 'Production Runs';
 const PRODUCTION_HEADERS = ['Run ID', 'Created On', 'Operator', 'Machine', 'Status', 'Skid Count', 'Notes', 'Submitted On', 'Finished On', 'Op ID'];
+// Coil line barcode labels printed ahead of a run: one row per batch (see printCoilLabels).
+const LABEL_PRINTS = 'Label Prints';
+const LABEL_PRINT_HEADERS = ['Date', 'Coil Line', 'First', 'Last', 'Count', 'Printed At', 'Printed By', 'Op ID'];
 
 // Slitter Department: a log-only traceability module. A session is one cutting sitting on a
 // Slitter #; each output pallet is its own row carrying an operator-entered count and a
@@ -153,7 +156,7 @@ const TICKET_NUMERIC_COLS = { 'QTY/LOAD': true, 'Weight': true, 'Spoilage': true
 // double-tapping or retrying) but not two devices landing on different Cloudflare servers.
 const READ_ONLY_FNS = new Set(['getRateTree', 'getAllTickets', 'getUsedTickets', 'getOperatorNames', 'getTicketCard',
   'getJobsForDate', 'getOpenJobs', 'getJobDetail', 'getProductionRuns', 'getRunDetail', 'getRawTable', 'getSlitterSessions',
-  'getSlitterDetail', 'getMasterSheet', 'getSkidHistory', 'getReceivers', 'getMaterials', 'getMaterialLoads', 'getDriveMatches', 'getLithoReport', 'getMetalsReport', 'getDepartmentReport', 'getAccessExport', 'getUseTrace', 'getSeamerEnds', 'getActiveCount', 'getCountHistory',
+  'getSlitterDetail', 'getMasterSheet', 'getSkidHistory', 'getReceivers', 'getMaterials', 'getMaterialLoads', 'getDriveMatches', 'getLithoReport', 'getMetalsReport', 'getDepartmentReport', 'getAccessExport', 'getUseTrace', 'getSeamerEnds', 'getActiveCount', 'getCountHistory', 'getCoilLabelNext',
   'snapshotCurrentWip']);   // the snapshot only READS the live sheet (it writes to the separate snapshots file)
 const LOCK_MAX_HOLD_MS = 120000;   // a write stuck longer than this stops blocking the ones behind it
 let lockChain = Promise.resolve();
@@ -458,6 +461,10 @@ async function handle(fn, args, env) {
       return cutCoil(sheets, args[0], args[1], args[2], args[3], args[4], args[5], args[6]);
     case 'discardCoilCarry': // (coilSkidId, operator, opId) drop an unfinished skid left for the next coil-line run
       return discardCoilCarry(sheets, args[0], args[1], args[2]);
+    case 'getCoilLabelNext': // (coilLine, dateYMD) the next label number for that line + day, and the batches already printed
+      return getCoilLabelNext(sheets, args[0], args[1]);
+    case 'printCoilLabels': // (coilLine, dateYMD, count, operator, opId) take the next `count` numbers for labels
+      return printCoilLabels(sheets, args[0], args[1], args[2], args[3], args[4]);
     case 'getRawTable': // (tableKey: 'steel' | 'tx')
       return getRawTable(sheets, args[0], env);
     case 'updateRawRow': // (tableKey, rowNum, fields, opId)
@@ -1234,7 +1241,7 @@ async function stampCells(sheets, tab, rowNum, map, fields) {
 // Each tab's unique key column: after an unclear append failure we look this value up to see
 // whether the row actually got saved before trying again (so a retry can't add it twice).
 const APPEND_KEYS = { [MASTER]: 'Skid ID', [TRANSACTIONS]: 'Op ID', [JOBS]: 'Job ID', [PRODUCTION]: 'Run ID',
-  [SLITTER_SESSIONS]: 'Session ID', [SLITTER_PALLETS]: 'Pallet ID', [COUNTS]: 'Session ID', [RECEIVERS]: 'Receiver ID', [MAT_RECEIVERS]: 'Receiver ID', [MATERIAL_TYPE_TAB]: 'Type', [MATERIALS]: 'Material ID', [MATERIAL_LIST]: 'Item ID', [MATERIAL_LOADS]: 'Load ID' };
+  [SLITTER_SESSIONS]: 'Session ID', [SLITTER_PALLETS]: 'Pallet ID', [COUNTS]: 'Session ID', [RECEIVERS]: 'Receiver ID', [MAT_RECEIVERS]: 'Receiver ID', [MATERIAL_TYPE_TAB]: 'Type', [MATERIALS]: 'Material ID', [MATERIAL_LIST]: 'Item ID', [MATERIAL_LOADS]: 'Load ID', [LABEL_PRINTS]: 'Op ID' };
 
 // Is `value` already in column `name` of `tab`? (Reads just that one column.)
 async function columnHas(sheets, tab, headers, name, value) {
@@ -4802,6 +4809,74 @@ async function discardCoilCarry(sheets, coilSkidId, operator, opId) {
     note: (sheetsLeft || 'The') + ' sheets on the unfinished skid' + (left ? ' left on ' + left : '') + (line ? ' (coil line ' + line + ')' : '') + ' were discarded — no skid was made.',
     timestamp: nowStamp(), runningTotal: 0 }, opId || '');
   return { ok: true, coilSkidId, discarded: sheetsLeft };
+}
+
+// ================= COIL LINE LABELS (Dymo barcode labels printed before a run) ============
+// The coil line asks the office for a strip of labels before it runs. Each label is the next ticket
+// number that line gets that day, by the same rule cutCoil numbers skids (MMDDYY-<line>NN: line 1
+// is -100, -101 …, line 2 is -200, -201 …). The 'Label Prints' tab remembers every batch, so a
+// second batch carries on after the first even before the coil line report is entered, and a
+// number is never printed twice. Unused labels are thrown away: a number only becomes a ticket
+// when cutCoil makes a skid with it.
+function coilLabelLine(v) {
+  const n = parseInt(String(v == null ? '' : v).replace(/[^0-9]/g, ''), 10);
+  if (n !== 1 && n !== 2) throw new Error('Pick coil line 1 or 2.');
+  return n;
+}
+function coilLabelDate(v) {
+  const d = String(v || '').trim();
+  return /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : todayYMD();
+}
+function coilLabelTicket(prefix, seq) { return prefix + (seq < 10 ? '0' + seq : String(seq)); }
+async function coilLabelState(sheets, line, date) {
+  const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  const prefix = dm[2] + dm[3] + dm[1].slice(2) + '-' + line;   // 2026-12-11, line 1 -> 121126-1
+  const seqRe = new RegExp('^' + prefix + '(\\d+)$');
+  const seqOf = (t) => { const m = seqRe.exec(String(t || '').trim()); return m ? parseInt(m[1], 10) : -1; };
+  let used = -1;
+  (await readTab(sheets, MASTER)).rows.forEach((o) => { used = Math.max(used, seqOf(o['Ticket'])); });
+  let prints = [];
+  try { prints = (await readTab(sheets, LABEL_PRINTS)).rows; } catch (e) { prints = []; }
+  const batches = prints.filter((o) => toYMD(o['Date']) === date && String(o['Coil Line']).trim() === String(line))
+    .map((o) => ({ first: String(o['First'] || '').trim(), last: String(o['Last'] || '').trim(), count: num(o['Count']),
+      at: String(o['Printed At'] || ''), by: String(o['Printed By'] || ''), opId: String(o['Op ID'] || '').trim() }));
+  const printed = batches.reduce((m, b) => Math.max(m, seqOf(b.last)), -1);
+  return { prefix, seqOf, used, printed, batches, next: Math.max(used, printed) + 1 };
+}
+// Every number in a batch, first to last.
+function coilLabelRange(st, first, last) {
+  const a = st.seqOf(first), b = st.seqOf(last), out = [];
+  for (let i = a; i >= 0 && i <= b; i++) out.push(coilLabelTicket(st.prefix, i));
+  return out;
+}
+async function getCoilLabelNext(sheets, coilLine, dateYMD) {
+  const line = coilLabelLine(coilLine), date = coilLabelDate(dateYMD);
+  const st = await coilLabelState(sheets, line, date);
+  return { line, date, next: coilLabelTicket(st.prefix, st.next), left: Math.max(0, 100 - st.next),
+    lastUsed: st.used >= 0 ? coilLabelTicket(st.prefix, st.used) : '',
+    batches: st.batches.map((b) => ({ first: b.first, last: b.last, count: b.count, at: b.at, by: b.by, tickets: coilLabelRange(st, b.first, b.last) })) };
+}
+async function printCoilLabels(sheets, coilLine, dateYMD, count, operator, opId) {
+  const line = coilLabelLine(coilLine), date = coilLabelDate(dateYMD);
+  const n = parseInt(count, 10);
+  if (!(n >= 1 && n <= 99)) throw new Error('Print between 1 and 99 labels.');
+  await ensureTab(sheets, LABEL_PRINTS, LABEL_PRINT_HEADERS);
+  const st = await coilLabelState(sheets, line, date);
+  const again = opId ? st.batches.filter((b) => b.opId === String(opId).trim())[0] : null;
+  if (again) return { line, date, duplicate: true, first: again.first, last: again.last, tickets: coilLabelRange(st, again.first, again.last) };
+  const last = st.next + n - 1;
+  if (last > 99) {
+    throw new Error('Coil line ' + line + ' only has ' + Math.max(0, 100 - st.next) + ' number' + (100 - st.next === 1 ? '' : 's') +
+      ' left for ' + date + ' (up to -' + line + '99).');
+  }
+  const first = coilLabelTicket(st.prefix, st.next), lastT = coilLabelTicket(st.prefix, last);
+  const tabNow = await readTab(sheets, LABEL_PRINTS);
+  await appendRowObj(sheets, LABEL_PRINTS, tabNow.headers, {
+    'Date': date, 'Coil Line': line, 'First': first, 'Last': lastT, 'Count': n,
+    'Printed At': nowStamp(), 'Printed By': String(operator || '').trim(), 'Op ID': opId || '' });
+  const tickets = [];
+  for (let i = st.next; i <= last; i++) tickets.push(coilLabelTicket(st.prefix, i));
+  return { line, date, first, last: lastT, tickets };
 }
 
 // ================= DATABASE (raw table viewer / manual editor) ======================

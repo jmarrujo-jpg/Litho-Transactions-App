@@ -2841,6 +2841,70 @@ const base = {
   await page.close();
 }
 
+// ---- Barcode labels (Dymo): coil line numbers, a whole row, one at a time
+{ const tix = [ticket('SKD-1', '101526-003', 'Current', { row: '12' }), ticket('SKD-2', '101526-001', 'WIP', { row: '12' }),
+    ticket('SKD-3', '100926-007', 'Used', { row: '12' }), ticket('SKD-4', '111326-014', 'Current', { row: '3' }), ticket('SKD-5', '090226-002', 'Pending', { row: '3' })];
+  const nextFor = (a) => ({ line: a[0], date: a[1], next: '121126-206', left: 94, lastUsed: '121126-205',
+    batches: [{ first: '121126-190', last: '121126-191', count: 2, at: '2026-12-11 07:02:00', by: 'Joel', tickets: ['121126-190', '121126-191'] }] });
+  const { page, calls } = await boot(Object.assign({}, base, {
+    getAllTickets: () => R(tix),
+    getCoilLabelNext: (a) => R(nextFor(a)),
+    printCoilLabels: (a) => R({ line: a[0], date: a[1], first: '121126-206', last: '121126-208', tickets: ['121126-206', '121126-207', '121126-208'] }),
+  }));
+  await page.evaluate(() => { window.__prints = []; window.print = () => window.__prints.push(document.getElementById('printArea').innerHTML); });
+  await page.evaluate(() => openDatabase()); await page.waitForTimeout(100);
+  await page.click('#dbLabelsBtn'); await page.waitForSelector('[data-lbline]');
+  ok('labels: asks which coil line first, nothing to print yet', !(await page.$('#lbCoilPrint')) && (await page.textContent('#view')).includes('Which coil line?'));
+  await page.click('[data-lbline="2"]'); await page.waitForSelector('#lbPreview');
+  const nx = calls.filter((c) => c.fn === 'getCoilLabelNext')[0];
+  ok('labels: checks the next number for that line and today', nx && nx.args[0] === 2 && /^\d{4}-\d{2}-\d{2}$/.test(nx.args[1]), nx && nx.args);
+  ok('labels: shows the numbers 20 labels would take', (await page.textContent('#lbPreview')).includes('Prints 121126-206 to 121126-225') && (await page.textContent('#lbCoilPrint')).includes('Print 20 labels'), await page.textContent('#lbPreview'));
+  await page.fill('#lbCount', '3');
+  ok('labels: the count changes the range', (await page.textContent('#lbPreview')).includes('121126-206 to 121126-208') && (await page.textContent('#lbCoilPrint')).includes('Print 3 labels'));
+  ok('labels: the batches already printed that day are listed', (await page.textContent('#view')).includes('121126-190 – -191') && (await page.textContent('#view')).includes('Joel'));
+  await page.click('#lbCoilPrint');
+  await page.waitForFunction(() => window.__prints.length === 1);
+  const pc = calls.filter((c) => c.fn === 'printCoilLabels')[0];
+  ok('labels: reserves the numbers (line, day, count, op id)', pc && pc.args[0] === 2 && pc.args[2] === 3 && /^op-|.{6,}/.test(String(pc.args[4])), pc && pc.args);
+  let pr = await page.evaluate(() => window.__prints[0]);
+  ok('labels: one Dymo-sized page per number, each with a Data Matrix', (pr.match(/class="dl"/g) || []).length === 3 && (pr.match(/<svg/g) || []).length === 3 &&
+    /size: 3\.5in 1\.125in/.test(pr) && pr.includes('121126-206') && pr.includes('121126-208') && pr.includes('Coil Line 2'), pr.slice(0, 400));
+  await page.waitForFunction(() => document.getElementById('lbPreview'));
+  ok('labels: checks the next number again after printing', calls.filter((c) => c.fn === 'getCoilLabelNext').length === 2);
+  await page.fill('#lbCount', '99');
+  ok('labels: more than are left is stopped', (await page.textContent('#lbPreview')).includes('Only 94 numbers left') && await page.$eval('#lbCoilPrint', (b) => b.disabled));
+  await page.click('[data-lbagain="0"]');
+  pr = await page.evaluate(() => window.__prints[1]);
+  ok('labels: Print again prints the same batch without taking new numbers', pr && (pr.match(/class="dl"/g) || []).length === 2 && pr.includes('121126-191') && calls.filter((c) => c.fn === 'printCoilLabels').length === 1);
+
+  await page.click('[data-lbtab="tickets"]'); await page.waitForSelector('#lbRowSel');
+  const opts = await page.$$eval('#lbRowSel option', (os) => os.map((o) => o.textContent));
+  ok('labels: rows in order, counting the tickets still on the floor', opts.join('|') === 'Pick a row…|Row 3 (2 tickets)|Row 12 (2 tickets)', opts);
+  await page.selectOption('#lbRowSel', '12'); await page.waitForTimeout(50);
+  let list = await page.textContent('#lbList');
+  ok('labels: a row puts every ticket on it on the list (not the Used one)', list.includes('101526-001') && list.includes('101526-003') && !list.includes('100926-007') && (await page.textContent('#lbTicketPrint')).includes('Print 2 labels'), list);
+  await page.click('[data-lbon="SKD-1"]'); await page.waitForTimeout(50);
+  ok('labels: untick one to leave it out', (await page.textContent('#lbTicketPrint')).includes('Print 1 label'));
+  await page.fill('#lbSearch', '111326014'); await page.waitForTimeout(50);
+  ok('labels: a ticket typed without the dash is found', (await page.textContent('#lbFound')).includes('111326-014'));
+  await page.press('#lbSearch', 'Enter'); await page.waitForTimeout(50);
+  ok('labels: Enter adds it', (await page.textContent('#lbList')).includes('111326-014') && (await page.textContent('#lbTicketPrint')).includes('Print 2 labels'));
+  await page.click('#lbTicketPrint');
+  pr = await page.evaluate(() => window.__prints[2]);
+  ok('labels: the ticked tickets print, each with its row and specs', pr && (pr.match(/class="dl"/g) || []).length === 2 && pr.includes('101526-001') && pr.includes('111326-014') &&
+    !pr.includes('101526-003') && pr.includes('Row 12') && pr.includes('75#'), pr && pr.slice(0, 300));
+  await page.click('#lbClear'); await page.waitForTimeout(50);
+  ok('labels: Clear list empties it', (await page.textContent('#lbList')).includes('Nothing yet') && await page.$eval('#lbTicketPrint', (b) => b.disabled));
+  await page.click('#view details summary'); await page.click('#lbTest');
+  ok('labels: a test label prints', (await page.evaluate(() => window.__prints[3] || '')).includes('TEST LABEL'));
+  await page.click('#backBtn'); await page.waitForTimeout(100);
+  ok('labels: Back returns to the Database', !!(await page.$('#dbLabelsBtn')));
+  await page.click('#dbLabelsBtn'); await page.waitForSelector('#lbBody');
+  ok('labels: the coil line is asked again next time', (await page.$('[data-lbtab="tickets"].active')) ? true : !(await page.$('#lbCoilPrint')));
+  ok('no page errors', !calls.some((c) => c.fn === '__pageerror'), calls.filter((c) => c.fn === '__pageerror'));
+  await page.close();
+}
+
 await browser.close();
 console.log((fail ? '✗' : '✓') + ' ui_test: ' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);
