@@ -109,78 +109,6 @@ const base = {
   await page.close();
 }
 
-// ---- 3. Create Job (the foreman): the line once, every pass up front; a failed Create sends the same passes again with the same opId
-{ let n = 0;
-  const pjob = { jobId: 'JOB-000009', description: 'Blue', createdBy: 'Ann', passMode: true, tickets: [], currentPass: 1,
-    passes: [{ group: '603X408', sub: '10-OUT', item: 'SIZE', pass: 1, line: 'Litho Line 1', lots: [{ lot: 'CS1', product: 'Clear Size' }], changes: [{}], tickets: [], started: true },
-             { group: '603X408', sub: '10-OUT', item: 'VARNISH', pass: 2, line: 'Litho Line 1', lots: [], changes: [{}], tickets: [], started: '' }] };
-  const { page, calls } = await boot(Object.assign({}, base, {
-    createJob: (args) => (++n === 1 ? { ok: false, error: 'Sheets API 503: unavailable' } : R({ jobId: 'JOB-000009', coatings: args[2], passMode: true })),
-    getJobDetail: () => R(pjob),
-    getMaterials: () => R({ materials: [{ id: 'M-1', lot: 'CS1', product: 'Clear Size', type: 'Litho Coating', status: 'In Stock', location: 'Coater Room' }], items: [], types: [] }),
-    getAllTickets: () => R([ticket('SKD-1', '100', 'Current')]),
-  }));
-  await page.evaluate(() => openCreateJob());
-  await page.waitForSelector('#psGroup option[value="603X408"]', { state: 'attached' });
-  ok('the line defaults to Litho Line 3', (await page.$eval('[data-plline="Litho Line 3"]', (b) => !b.classList.contains('secondary'))));
-  await page.click('[data-plline="Litho Line 1"]');
-  await page.selectOption('#psGroup', '603X408');
-  await page.waitForTimeout(100);
-  ok('#OUT defaults to highest', (await page.$eval('#psSub', (s) => s.value)) === '10-OUT');
-  await page.selectOption('#psItem', 'SIZE');
-  await page.waitForSelector('#plLot');
-  await page.fill('#plLot', 'cs1'); await page.press('#plLot', 'Enter');
-  ok('a known lot fills in its material', (await page.textContent('#plBox')).includes('Clear Size'));
-  await page.click('#npAdd');
-  ok('pass 1 goes on the list; the form is ready for pass 2', /Pass 1: SIZE/.test(await page.textContent('#npList')) && (await page.textContent('#npTitle')) === 'Pass 2' && !(await page.textContent('#plBox')).includes('Clear Size'));
-  await page.selectOption('#psItem', 'VARNISH');      // pass 2 left in the picker: still counts
-  await page.fill('#jobOperator', '');
-  await page.click('#startJobSetupBtn');                  // no operator -> toast
-  await page.fill('#jobOperator', 'Ann');
-  await page.click('#startJobSetupBtn');                  // server fails
-  await page.waitForSelector('#modalOk'); await page.click('#modalOk');
-  await page.click('#startJobSetupBtn');                  // works
-  await page.waitForSelector('#jobTicketSearch');
-  const cj = calls.filter((c) => c.fn === 'createJob');
-  ok('two createJob calls', cj.length === 2, cj.length);
-  ok('each sent both passes on Litho Line 1, pass 1 with its lot', cj.every((c) => c.args[2].length === 2 && c.args[2].every((x) => x.line === 'Litho Line 1') && c.args[2][0].item === 'SIZE' && c.args[2][0].lots[0].lot === 'CS1' && c.args[2][1].item === 'VARNISH' && c.args[2][1].lots.length === 0), cj.map((c) => c.args[2]));
-  ok('retry reused the opId', cj[0].args[4] === cj[1].args[4], cj.map((c) => c.args[4]));
-  ok('ticket search has focus', await page.evaluate(() => document.activeElement && document.activeElement.id === 'jobTicketSearch'));
-  ok('name field prefilled with creator on a new job', (await page.$eval('#jobTicketOperator', (el) => el.value)) === 'Ann');
-  ok('the job screen says what is running now', /Now running: Pass 1 — SIZE/.test(await page.textContent('#view')) && /start Pass 2: VARNISH/.test(await page.textContent('#view')));
-  ok('no page errors', !calls.some((c) => c.fn === '__pageerror'), calls.filter((c) => c.fn === '__pageerror'));
-  await page.close();
-}
-
-// ---- 4. Resumed job: tickets are logged under the person adding them, not the creator
-{ const { page, calls } = await boot(Object.assign({}, base, {
-    getJobDetail: () => R({ jobId: 'JOB-000003', description: 'Blue', createdBy: 'Creator', coatings: [{ group: '603X408', sub: '10-OUT', item: 'SIZE' }], tickets: [] }),
-    getAllTickets: () => R([ticket('SKD-7', '777', 'Current')]),
-    jobAddTicket: (args) => R({ skidId: args[1], ticket: '777', litho: 2.5, jobId: args[0] }),
-  }));
-  await page.evaluate(() => resumeJob('JOB-000003'));
-  await page.waitForSelector('#jobTicketOperator');
-  ok('name field blank on a resumed job (not the creator)', (await page.$eval('#jobTicketOperator', (el) => el.value)) === '');
-  await page.fill('#jobTicketSearch', '777');
-  await page.waitForTimeout(200);
-  const pick = await page.$('#jobQueuePicker [data-pick]');
-  if (pick) await pick.click();
-  await page.waitForSelector('#addTicketToJobBtn', { timeout: 3000 }).catch(() => {});
-  if (await page.$('#addTicketToJobBtn')) {
-    await page.click('#addTicketToJobBtn');
-    await page.waitForTimeout(150);
-    ok('refused without a name', calls.filter((c) => c.fn === 'jobAddTicket').length === 0);
-    await page.fill('#jobTicketOperator', 'Bob');
-    await page.click('#addTicketToJobBtn');
-    await page.waitForTimeout(300);
-    const ja = calls.filter((c) => c.fn === 'jobAddTicket');
-    ok('logged as Bob', ja.length === 1 && ja[0].args[5] === 'Bob', ja.map((c) => c.args[5]));
-    ok('blank Tested BW sent as blank', ja[0] && ja[0].args[8] === '', ja[0] && ja[0].args);
-    ok('button text has no raw entity', !(await page.textContent('#view')).includes('&hellip;'));
-  } else ok('could open the picked ticket', false, await page.innerHTML('#jobQueuePicker'));
-  await page.close();
-}
-
 // ---- 5. WIP litho cost: blank is rejected, "1,234.50" goes through clean
 { const { page, calls } = await boot(Object.assign({}, base, {
     getTicketCard: () => R(card({ 'Skid ID': 'SKD-2', 'Ticket': '200', 'Status': 'WIP', 'Litho': 10 }, { litho: 10 })),
@@ -304,19 +232,19 @@ const base = {
   const n = (fn) => calls.filter((c) => c.fn === fn).length;
   ok('no operator-names request on page load', n('getOperatorNames') === 0);
   await enterLitho(page, 'Alex');
-  ok('Litho list loads once', n('getAllTickets') === 1 && n('getOpenJobs') === 1, [n('getAllTickets'), n('getOpenJobs')]);
+  ok('Litho list loads once (no open-jobs request)', n('getAllTickets') === 1 && n('getOpenJobs') === 0, [n('getAllTickets'), n('getOpenJobs')]);
   await page.click('#backBtn'); await page.waitForTimeout(100);
   await enterLitho(page, 'Alex');
-  ok('coming back within minutes reuses the list', n('getAllTickets') === 1 && n('getOpenJobs') === 1, [n('getAllTickets'), n('getOpenJobs')]);
+  ok('coming back within minutes reuses the list', n('getAllTickets') === 1, n('getAllTickets'));
   ok('reused list still shows the tickets', (await page.textContent('#allListContainer')).includes('A1'));
   await page.evaluate(() => new Promise((res) => runMutation('updateTicketDetails', ['SKD-A', {}, 'Ann', '', newOpId()], res, res)));
   await page.click('#backBtn'); await page.waitForTimeout(100);
   await enterLitho(page, 'Alex');
-  ok('after a save the list reloads', n('getAllTickets') === 2 && n('getOpenJobs') === 2, [n('getAllTickets'), n('getOpenJobs')]);
-  await page.evaluate(() => { ticketsLoadedAt -= 4 * 60 * 1000; openJobsAt -= 4 * 60 * 1000; });   // 4 minutes pass
+  ok('after a save the list reloads', n('getAllTickets') === 2, n('getAllTickets'));
+  await page.evaluate(() => { ticketsLoadedAt -= 4 * 60 * 1000; });   // 4 minutes pass
   await page.click('#backBtn'); await page.waitForTimeout(100);
   await enterLitho(page, 'Alex');
-  ok('after 3+ minutes the list reloads', n('getAllTickets') === 3 && n('getOpenJobs') === 3, [n('getAllTickets'), n('getOpenJobs')]);
+  ok('after 3+ minutes the list reloads', n('getAllTickets') === 3, n('getAllTickets'));
   await page.close();
 }
 
@@ -364,67 +292,20 @@ const base = {
   await page.close();
 }
 
-// ---- 13. Tested BW on "add ticket to job": shown, checked, sent, displayed
-{ const { page, calls } = await boot(Object.assign({}, base, {
-    getJobDetail: () => R({ jobId: 'JOB-000009', description: 'Blue', createdBy: 'Ann', coatings: [{ group: '603X408', sub: '10-OUT', item: 'SIZE' }], tickets: [] }),
-    getAllTickets: () => R([ticket('SKD-8', '888', 'Current')]),
-    jobAddTicket: (args) => R({ skidId: args[1], ticket: '888', litho: 2.5, jobId: args[0], sheetsRun: 100, testedBw: args[8] ? Number(args[8]) : undefined }),
-  }));
-  await page.evaluate(() => resumeJob('JOB-000009'));
-  await page.waitForSelector('#jobTicketOperator');
-  await page.fill('#jobTicketOperator', 'Ann');
-  await page.fill('#jobTicketSearch', '888');
-  await page.waitForTimeout(200);
-  await page.click('#jobQueuePicker [data-pick]');
-  await page.waitForSelector('#jobTestedBw');
-  ok('Tested BW box shows the ticket BW as a hint', (await page.textContent('#jobPickedTicketCard')).includes('ticket says 75'));
-  ok('Tested BW box uses the decimal keypad', (await page.$eval('#jobTestedBw', (el) => el.inputMode)) === 'decimal');
-  ok('the example is the ticket BW less 3, and the box starts empty', (await page.$eval('#jobTestedBw', (el) => el.placeholder)) === 'e.g. 72' && (await page.$eval('#jobTestedBw', (el) => el.value)) === '');
-  await page.evaluate(() => { const el = document.getElementById('jobTestedBw'); el.type = 'text'; el.value = '7x'; });   // what a paste could leave
-  await page.click('#addTicketToJobBtn');
-  await page.waitForTimeout(150);
-  ok('bad Tested BW blocked before sending', calls.filter((c) => c.fn === 'jobAddTicket').length === 0);
-  await page.fill('#jobTestedBw', '75.3');
-  await page.click('#addTicketToJobBtn');
-  await page.waitForTimeout(300);
-  const ja = calls.filter((c) => c.fn === 'jobAddTicket');
-  ok('Tested BW sent with the add', ja.length === 1 && ja[0].args[8] === '75.3', ja.map((c) => c.args));
-  ok('added list shows the Tested BW', (await page.textContent('#jobAddedList')).includes('75.3'));
-  ok('no "not saved" warning when the server confirms it', !(await page.$('.modal-overlay')));
-  await page.close();
-}
-// ---- 14. An older Worker that ignores Tested BW: the operator is told
-{ const { page } = await boot(Object.assign({}, base, {
-    getJobDetail: () => R({ jobId: 'JOB-000010', description: 'Blue', createdBy: 'Ann', coatings: [{ group: '603X408', sub: '10-OUT', item: 'SIZE' }], tickets: [] }),
-    getAllTickets: () => R([ticket('SKD-9', '999', 'Current')]),
-    jobAddTicket: (args) => R({ skidId: args[1], ticket: '999', litho: 2.5, jobId: args[0] }),   // no testedBw echo
-  }));
-  await page.evaluate(() => resumeJob('JOB-000010'));
-  await page.waitForSelector('#jobTicketOperator');
-  await page.fill('#jobTicketOperator', 'Ann');
-  await page.fill('#jobTicketSearch', '999');
-  await page.waitForTimeout(200);
-  await page.click('#jobQueuePicker [data-pick]');
-  await page.waitForSelector('#jobTestedBw');
-  await page.fill('#jobTestedBw', '76.1');
-  await page.click('#addTicketToJobBtn');
-  await page.waitForTimeout(300);
-  ok('warns when the Tested BW was not saved', ((await page.textContent('#modalRoot')) || '').includes('Tested BW not saved'));
-  await page.close();
-}
-
-// ---- 15. Litho sign-in: pick a name; managers and workers get different screens
+// ---- 15. Litho sign-in: pick a name; managers get the line, Foreman Review and the list; workers go straight to the line
 { const { page, calls } = await boot(Object.assign({}, base, {
     getAllTickets: () => R([ticket('SKD-A', 'A1', 'Current')]),
-    getOpenJobs: () => R([{ jobId: 'JOB-000004', description: 'Blue run', ticketCount: 2, coatings: 'SIZE' }]),
+    getLithoLine: (a) => R({ line: a[0], pass: null, customers: [] }),
+    getLithoReview: () => R({ passes: [], oldJobs: [] }),
   }));
+  await page.evaluate(() => { try { localStorage.setItem('cscLithoLine', 'Litho Line 1'); } catch (e) {} });
   await page.click('#tileLitho');
   await page.click('#tileLithoLine');
   await page.waitForSelector('#lithoUserSelect');
   const names = await page.$$eval('#lithoUserSelect option', (os) => os.map((o) => o.textContent));
   ok('name list: placeholder + Alex, Joel, Jonathan, Worker', JSON.stringify(names) === JSON.stringify(['Select name…', 'Alex', 'Joel', 'Jonathan', 'Worker']), names);
   await page.click('#lithoLoginBtn'); await page.waitForTimeout(100);
-  ok('must pick a name', await page.$('#lithoUserSelect') !== null && !(await page.$('#newJobBtn')));
+  ok('must pick a name', await page.$('#lithoUserSelect') !== null && !(await page.$('#llOpenBtn')));
   ok('no ticket list loaded before signing in', calls.filter((c) => c.fn === 'getAllTickets').length === 0);
 
   // Manager
@@ -432,81 +313,41 @@ const base = {
   await page.click('#lithoLoginBtn'); await page.waitForTimeout(300);
   let txt = await page.textContent('#view');
   ok('manager: greeted by name', txt.includes('Joel') && txt.includes('Manager'));
-  ok('manager: New Job + Review Jobs', !!(await page.$('#newJobBtn')) && !!(await page.$('#reviewJobsBtn')));
+  ok('manager: Litho Line + Foreman Review + Add Ticket, no New Job / Review Jobs', !!(await page.$('#llOpenBtn')) && !!(await page.$('#reviewBtn')) && !!(await page.$('#addTicketBtn')) &&
+    !(await page.$('#newJobBtn')) && !(await page.$('#reviewJobsBtn')) && !txt.includes('Review Jobs') && !txt.includes('New Job'));
+  ok('manager: no open-jobs bar', !(await page.$('#openJobsBar')) && calls.filter((c) => c.fn === 'getOpenJobs').length === 0);
   ok('manager: sees the ticket list', (await page.textContent('#allListContainer')).includes('A1'));
-  await page.click('#reviewJobsBtn'); await page.waitForTimeout(200);
-  ok('manager: Review Jobs opens', await page.evaluate(() => state.view === 'review'));
+  await page.click('#reviewBtn'); await page.waitForTimeout(200);
+  ok('manager: Foreman Review opens', await page.evaluate(() => state.view === 'lithoReview') && (await page.textContent('#view')).includes('No passes waiting'));
   await page.click('#backBtn'); await page.waitForTimeout(200);
-  ok('Back from Review Jobs returns to the manager home', await page.evaluate(() => state.view === 'all') && !!(await page.$('#reviewJobsBtn')));
-  await page.evaluate(() => openCreateJob()); await page.waitForTimeout(150);
-  ok('operator name pre-filled with the signed-in name', (await page.$eval('#jobOperator', (el) => el.value)) === 'Joel');
+  ok('Back from Foreman Review returns to the manager home', await page.evaluate(() => state.view === 'all') && !!(await page.$('#reviewBtn')));
+  await page.click('#llOpenBtn'); await page.waitForTimeout(250);
+  ok('manager: Litho Line opens the remembered line', await page.evaluate(() => state.view === 'lithoLine') && (await page.textContent('#view')).includes('Litho Line 1'));
+  await page.click('#backBtn'); await page.waitForTimeout(200);
+  ok('Back from the line returns a manager to the manager home', !!(await page.$('#reviewBtn')));
+  await page.click('#addTicketBtn'); await page.waitForTimeout(150);
+  ok('operator name pre-filled with the signed-in name', (await page.$eval('#atOperator', (el) => el.value)) === 'Joel');
 
   // Worker
   await page.click('#backBtn'); await page.waitForTimeout(150);
   await page.click('#lithoSwitchBtn'); await page.waitForTimeout(150);
   ok('Change name shows the picker with the current name selected', (await page.$eval('#lithoUserSelect', (el) => el.options[el.selectedIndex].textContent)) === 'Joel');
-  const loadsBefore = calls.filter((c) => c.fn === 'getAllTickets').length;
+  const loadsBefore = calls.filter((c) => c.fn === 'getLithoLine').length;
   await page.selectOption('#lithoUserSelect', { label: 'Worker' });
   await page.click('#lithoLoginBtn'); await page.waitForTimeout(300);
   txt = await page.textContent('#view');
-  ok('worker: Open Jobs, Add Ticket — no New Job (the foreman makes jobs)', !(await page.$('#newJobBtn')) && !!(await page.$('#openJobsBtn')) && !!(await page.$('#addTicketBtn')));
-  ok('worker: no Review Jobs', !(await page.$('#reviewJobsBtn')));
-  ok('worker: no ticket list', !(await page.$('#allListContainer')) && !txt.includes('A1'));
+  ok('worker: straight to the line screen', await page.evaluate(() => state.view === 'lithoLine') && calls.filter((c) => c.fn === 'getLithoLine').length === loadsBefore + 1 && txt.includes('Litho Line 1'));
+  ok('worker: no Foreman Review, no ticket list', !(await page.$('#reviewBtn')) && !(await page.$('#allListContainer')) && !txt.includes('A1'));
   ok('worker: not labelled manager', !txt.includes('Manager'));
-  ok('worker home does not load the ticket list', calls.filter((c) => c.fn === 'getAllTickets').length === loadsBefore);
-  await page.evaluate(() => openReview()); await page.waitForTimeout(150);
-  ok('worker: Review Jobs blocked even if reached directly', await page.evaluate(() => state.view !== 'review'));
-  await page.click('#openJobsBtn'); await page.waitForTimeout(300);
-  ok('worker: Open Jobs lists the open job', (await page.textContent('#view')).includes('Blue run'));
+  await page.evaluate(() => openLithoReview()); await page.waitForTimeout(150);
+  ok('worker: Foreman Review blocked even if reached directly', await page.evaluate(() => state.view !== 'lithoReview') && calls.filter((c) => c.fn === 'getLithoReview').length === 1);
   await page.click('#backBtn'); await page.waitForTimeout(150);
-  ok('Back from Open Jobs returns to the worker home', !!(await page.$('#openJobsBtn')));
-  await page.click('#backBtn'); await page.waitForTimeout(150);
-  ok('Back from the Litho home goes to the Litho Department chooser', !!(await page.$('#tileLithoLine')) && !!(await page.$('#tileMoveWip')));
+  ok('Back from the line takes a worker to the Litho Department chooser', !!(await page.$('#tileLithoLine')) && !!(await page.$('#tileMoveWip')));
   await page.click('#backBtn'); await page.waitForTimeout(150);
   ok('Back from the chooser goes to the landing screen', !!(await page.$('#tileLitho')));
   await page.reload(); await page.waitForTimeout(300);
   await page.click('#tileLitho'); await page.click('#tileLithoLine'); await page.waitForTimeout(150);
   ok('after a refresh nobody is pre-selected', (await page.$eval('#lithoUserSelect', (el) => el.value)) === '');
-  ok('no page errors', !calls.some((c) => c.fn === '__pageerror'), calls.filter((c) => c.fn === '__pageerror'));
-  await page.close();
-}
-
-// ---- 16. Worker opening a job from Open Jobs: sees its coatings and only adds tickets
-{ const job = { jobId: 'JOB-000004', description: 'Blue run', createdBy: 'Alex', tickets: [],
-    coatings: [{ group: '603X408', sub: '10-OUT', item: 'SIZE' }, { group: '603X408', sub: '10-OUT', item: 'VARNISH' }] };
-  const { page, calls } = await boot(Object.assign({}, base, {
-    getOpenJobs: () => R([{ jobId: job.jobId, description: job.description, ticketCount: 0, coatings: 'SIZE, VARNISH' }]),
-    getJobDetail: () => R(job),
-    getAllTickets: () => R([ticket('SKD-7', '777', 'Current')]),
-    jobAddTicket: (a) => R({ skidId: a[1], ticket: '777', litho: 6.5, jobId: a[0], sheetsRun: 100 }),
-  }));
-  await enterLitho(page, 'Worker');
-  await page.click('#openJobsBtn'); await page.waitForTimeout(250);
-  await page.click('[data-resume="JOB-000004"]'); await page.waitForTimeout(300);
-  const items = await page.$$eval('#jobCoatingsList li', (ls) => ls.map((l) => l.textContent));
-  ok('worker: job coatings listed', items.length === 2 && items[0].includes('SIZE') && items[1].includes('VARNISH') && items[0].includes('10-OUT'), items);
-  ok('worker: no "Add a coating" section', !(await page.$('#jobAddCoatBtn')) && !(await page.textContent('#view')).includes('Add a coating'));
-  ok('worker: can add a ticket', !!(await page.$('#jobTicketSearch')));
-  ok('worker: name pre-filled', (await page.$eval('#jobTicketOperator', (el) => el.value)) === 'Worker');
-  ok('worker: no mention of Review Jobs', !(await page.textContent('#view')).includes('Review Jobs'));
-  ok('worker: no ticket list until they scan/type', !(await page.$('#jobQueuePicker [data-pick]')) && (await page.textContent('#jobQueuePicker')).includes('Scan or type'));
-  await page.fill('#jobTicketSearch', '777'); await page.waitForTimeout(200);
-  await page.click('#jobQueuePicker [data-pick]');
-  await page.waitForSelector('#addTicketToJobBtn');
-  await page.click('#addTicketToJobBtn'); await page.waitForTimeout(300);
-  const ja = calls.filter((c) => c.fn === 'jobAddTicket');
-  ok('worker: ticket added to the job', ja.length === 1 && ja[0].args[0] === 'JOB-000004' && ja[0].args[5] === 'Worker', ja.map((c) => c.args));
-  await page.click('#finishJobBtn'); await page.waitForTimeout(200);
-  ok('worker: Done returns to the worker home', !!(await page.$('#openJobsBtn')));
-
-  // Manager opening the same job still gets the recipe editor
-  await page.click('#lithoSwitchBtn'); await page.waitForTimeout(100);
-  await page.selectOption('#lithoUserSelect', { label: 'Alex' });
-  await page.click('#lithoLoginBtn'); await page.waitForTimeout(300);
-  await page.evaluate(() => resumeJob('JOB-000004')); await page.waitForTimeout(300);
-  ok('manager: coatings listed too', (await page.$$('#jobCoatingsList li')).length === 2);
-  ok('manager: can still add a coating', !!(await page.$('#jobAddCoatBtn')));
-  ok('manager: picker still lists tickets', !!(await page.$('#jobQueuePicker [data-pick]')));
   ok('no page errors', !calls.some((c) => c.fn === '__pageerror'), calls.filter((c) => c.fn === '__pageerror'));
   await page.close();
 }
@@ -750,7 +591,7 @@ const base = {
   await page.evaluate(() => { openDatabase(); }); await page.waitForTimeout(300);
   ok('Database opens on the Master sheet', !!(await page.$('#msList')) && calls.filter((c) => c.fn === 'getMasterSheet').length === 1 && calls.filter((c) => c.fn === 'getRawTable').length === 0);
   ok('lists the tickets', (await page.textContent('#msList')).includes('501') && (await page.textContent('#msList')).includes('504'));
-  ok('Pending is read-only', !(await page.$('[data-msst="SKD-4"]')) && (await page.textContent('#msList')).includes('Review Jobs'));
+  ok('Pending is read-only', !(await page.$('[data-msst="SKD-4"]')) && (await page.textContent('#msList')).includes('Foreman Review'));
   ok('no save bar before changes', await page.$eval('#msBar', (b) => b.style.display === 'none'));
   await page.selectOption('[data-msst="SKD-2"]', 'Used'); await page.waitForTimeout(100);
   await page.selectOption('[data-msst="SKD-3"]', 'WIP'); await page.waitForTimeout(100);
@@ -2183,71 +2024,6 @@ const base = {
   await page.close();
 }
 
-// ---- 48. At the line: pass 2 is running; workers re-scan tickets, scan a lot label (it replaces that
-// material's lot), an unknown code can be added as a lot; the line changes over to pass 3; the foreman adds a pass.
-{ const P = (n, item, tickets, lots, started) => ({ group: '603X408', sub: '10-OUT', item, pass: n, line: 'Litho Line 3', lots: lots || [], changes: [{}], tickets: tickets || [], started });
-  let job = { jobId: 'JOB-000020', description: 'Blue run', createdBy: 'Ann', status: 'Pending', passMode: true, notes: '', currentPass: 2,
-    tickets: [{ skidId: 'SKD-1', ticket: '100' }, { skidId: 'SKD-2', ticket: '101' }],
-    passes: [P(1, 'SIZE', [{ skidId: 'SKD-1', ticket: '100', passNumber: 1 }, { skidId: 'SKD-2', ticket: '101', passNumber: 1 }], [], true),
-             P(2, 'VARNISH', [], [{ lot: 'V1', product: 'Varnish 9' }, { lot: 'T1', product: 'Thinner T' }], true), P(3, 'SIZE', [], [], '')] };
-  job.coatings = job.passes;
-  const { page, calls } = await boot(Object.assign({}, base, {
-    getJobDetail: () => R(job),
-    getMaterials: () => R({ materials: [{ id: 'M-7', lot: 'V2', product: 'Varnish 9', type: 'Litho Coating', status: 'In Stock', location: 'Ink Room' }], items: [{ name: 'Varnish 9', type: 'Litho Coating', active: true }], types: ['Litho Coating'] }),
-    jobAddTicket: (a) => { const tk = a[1] === 'SKD-1' ? '100' : '101'; job.passes[job.currentPass - 1].tickets.push({ skidId: a[1], ticket: tk, passNumber: 2 });
-      return R({ skidId: a[1], ticket: tk, jobId: a[0], jobPass: job.currentPass, lots: 'V1 (Varnish 9)', detail: { coatings: [{ passNumber: 2 }] } }); },
-    setJobPassLots: (a) => { job.passes[a[4] - 1].lots = a[1]; job.passes[a[4] - 1].changes.push({}); return R(job); },
-    nextJobPass: (a) => { job.currentPass = a[1]; job.passes[a[1] - 1].started = true; return R(job); },
-    addJobPass: (a) => { job.passes.push(P(job.passes.length + 1, a[1].item, [], a[1].lots, '')); return R(job); },
-  }));
-  await page.evaluate(() => { lithoUser = { name: 'Bob', manager: false }; resumeJob('JOB-000020'); });
-  await page.waitForSelector('#pjEarlier [data-pjadd]');
-  ok('pass 2 is running; the job\'s tickets are listed to re-scan', (await page.$$('#pjEarlier [data-pjadd]')).length === 2 && /Now running: Pass 2 — VARNISH/.test(await page.textContent('#view')) && /Pass 3: SIZE.*not started/.test(await page.textContent('#view')));
-  ok('a worker sees no foreman tools', !(await page.$('#pjAdd')));
-  await page.fill('#jobTicketOperator', 'Bob');
-  await page.click('[data-pjadd="SKD-1"]'); await page.waitForTimeout(150);
-  let ja = calls.filter((c) => c.fn === 'jobAddTicket');
-  ok('one tap adds it to the pass (no sheet count)', ja.length === 1 && ja[0].args[1] === 'SKD-1' && ja[0].args[2] === '' && ja[0].args[5] === 'Bob', ja.map((c) => c.args));
-  await page.fill('#jobTicketSearch', '100'); await page.press('#jobTicketSearch', 'Enter'); await page.waitForTimeout(100);
-  ok('scanning it again does not add it twice', calls.filter((c) => c.fn === 'jobAddTicket').length === 1);
-  await page.fill('#jobTicketSearch', '101'); await page.press('#jobTicketSearch', 'Enter'); await page.waitForTimeout(150);
-  ja = calls.filter((c) => c.fn === 'jobAddTicket');
-  ok('scanning a job ticket + Enter adds it', ja.length === 2 && ja[1].args[1] === 'SKD-2', ja.map((c) => c.args));
-  // a lot label: replaces that material's lot
-  await page.fill('#jobTicketSearch', 'V2'); await page.press('#jobTicketSearch', 'Enter');
-  await page.waitForSelector('#modalOk');
-  ok('a scanned lot label says what it replaces', /replaces lot V1/.test(await page.textContent('#modalRoot')));
-  await page.click('#modalOk'); await page.waitForTimeout(200);
-  let sl = calls.filter((c) => c.fn === 'setJobPassLots');
-  ok('…and saves pass 2 with V2 instead of V1 (the thinner stays)', sl.length === 1 && sl[0].args[4] === 2 && sl[0].args[1].map((l) => l.lot).join() === 'T1,V2', sl.map((c) => c.args));
-  // an unknown code
-  await page.fill('#jobTicketSearch', 'ZZ-9'); await page.press('#jobTicketSearch', 'Enter');
-  await page.waitForSelector('#pjNewLot'); await page.click('#pjNewLot');
-  await page.waitForSelector('#plMat');
-  await page.fill('#plMat', 'Clear Size 77'); await page.click('#plMatOk');
-  await page.click('#pjLotsSave'); await page.waitForTimeout(200);
-  sl = calls.filter((c) => c.fn === 'setJobPassLots');
-  ok('an unknown code can be added as a new lot with its material', sl.length === 2 && sl[1].args[1].some((l) => l.lot === 'ZZ-9' && l.product === 'Clear Size 77' && l.type === 'Litho Coating'), sl[1] && sl[1].args);
-  // the line changes over
-  await page.click('#pjNext'); await page.waitForSelector('#modalOk'); await page.click('#modalOk'); await page.waitForTimeout(200);
-  const nx = calls.filter((c) => c.fn === 'nextJobPass')[0];
-  ok('Line changed over starts pass 3', nx && nx.args[0] === 'JOB-000020' && nx.args[1] === 3 && /Now running: Pass 3 — SIZE/.test(await page.textContent('#view')), nx && nx.args);
-  ok('the last pass has no next button', !(await page.$('#pjNext')) && /This is the last pass/.test(await page.textContent('#view')));
-  // the foreman adds a pass
-  await page.evaluate(() => { lithoUser = { name: 'Ann', manager: true }; renderPassJob(); });
-  await page.click('#pjAdd'); await page.waitForSelector('#pjAddSave');
-  await page.waitForTimeout(150);
-  await page.selectOption('#psItem', 'VARNISH');
-  await page.click('#pjAddSave'); await page.waitForTimeout(200);
-  const ap = calls.filter((c) => c.fn === 'addJobPass')[0];
-  ok('the foreman adds pass 4', ap && ap.args[1].item === 'VARNISH' && /start Pass 4: VARNISH/.test(await page.textContent('#view')), ap && ap.args);
-  // Review Jobs shows the passes and an Open button
-  await page.evaluate(() => { openJob('JOB-000020'); }); await page.waitForSelector('#jrContinue');
-  ok('Review shows each pass with its lots, no Add Coating', /Pass 1:.*SIZE/.test(await page.textContent('#view')) && /ZZ-9/.test(await page.textContent('#view')) && !(await page.$('#jrAddCoatingBtn')));
-  ok('no page errors', !calls.some((c) => c.fn === '__pageerror'), calls.filter((c) => c.fn === '__pageerror'));
-  await page.close();
-}
-
 // ---- 49. Departments + the Materials Master File: Materials filters by department; Add Lots for
 // Plastics shows only its types and machines; the Master File edits lots, materials and machines.
 { const mats = {
@@ -2904,6 +2680,336 @@ const base = {
   await page.click('#dbLabelsBtn'); await page.waitForSelector('#lbBody');
   ok('labels: the coil line is asked again next time', (await page.$('[data-lbtab="tickets"].active')) ? true : !(await page.$('#lbCoilPrint')));
   ok('no page errors', !calls.some((c) => c.fn === '__pageerror'), calls.filter((c) => c.fn === '__pageerror'));
+  await page.close();
+}
+
+// ---- 52. Litho Line: the iPad remembers its line; New pass finds the coating by chem code; the customer is required (not G/P)
+const RATE_L = (() => {
+  const rows = [
+    ['603X408,409,410,700,812', '5-OUT', 'OUTSIDE SIZE COAT', '51S28AA', 5],
+    ['603X408,409,410,700,812', '10-OUT', 'OUTSIDE SIZE COAT', '51S28AA', 3],
+    ['603X408,409,410,700,812', '10-OUT', 'OUTSIDE CLEAR BODY VARNISH', '51S01AB', 4],
+    ['603X408,409,410,700,812', '10-OUT', 'OUTSIDE CLEAR END ENAMEL', '51S01AB', 2],
+    ['401 & 404 ENDS', '', 'OUTSIDE CLEAR END ENAMEL', '51S01AB', 1.5],
+    ['Specialty / Low Volume / Setup', '', 'WAX ONLY', '', 7],
+    ['Specialty / Low Volume / Setup', '', 'OLD GOLD DO NOT USE', '', 9],
+  ];
+  const groups = [], tree = {};
+  rows.forEach(([g, sub, item, chemCode, totalCost]) => {
+    if (!tree[g]) { tree[g] = { subs: [], items: {} }; groups.push(g); }
+    if (!tree[g].items[sub]) { tree[g].items[sub] = []; tree[g].subs.push(sub); }
+    tree[g].items[sub].push({ item, chemCode, appCost: 0, lineCost: 0, totalCost });
+  });
+  return { groups, tree, addonGroup: 'Specialty / Low Volume / Setup', addons: [] };
+})();
+const noErrors = (calls) => ok('no page errors', !calls.some((c) => c.fn === '__pageerror'), calls.filter((c) => c.fn === '__pageerror'));
+{ let running = null;
+  const lineOut = (a) => ({ line: a, pass: running, customers: ['Cora Beverages', 'Dell Foods'] });
+  const { page, calls } = await boot(Object.assign({}, base, {
+    getRateTree: () => R(RATE_L),
+    getLithoLine: (a) => R(lineOut(a[0])),
+    createLithoPass: (a) => { running = { passId: 'PASS-000003', line: a[0], item: a[1].item, chemCode: a[1].chemCode, customer: a[2], createdAt: '2026-12-14 07:05:00', createdBy: a[3], status: 'Running', tickets: [] };
+      return R(lineOut(a[0])); },
+  }));
+  await enterLitho(page, 'Worker');
+  ok('first time: asks which line this iPad is on', (await page.$$('[data-llline]')).length === 2 && calls.filter((c) => c.fn === 'getLithoLine').length === 0);
+  await page.click('[data-llline="Litho Line 1"]'); await page.waitForTimeout(250);
+  const gl = calls.filter((c) => c.fn === 'getLithoLine');
+  ok('the line is loaded and remembered', gl.length === 1 && gl[0].args[0] === 'Litho Line 1' && (await page.evaluate(() => localStorage.getItem('cscLithoLine'))) === 'Litho Line 1');
+  ok('no pass running: says so, with a big New pass button', (await page.textContent('#view')).includes('No pass is running') && !!(await page.$('#llNewBtn')));
+  await page.click('#llNewBtn'); await page.waitForSelector('#llNewCode');
+  ok('before a code is typed only the no-code coatings show', !(await page.$('[data-coatpick="OUTSIDE SIZE COAT"]')) && !!(await page.$('[data-coatpick="WAX ONLY"]')));
+  ok('DO NOT USE coatings are never offered', !(await page.$('[data-coatpick="OLD GOLD DO NOT USE"]')));
+  await page.fill('#llNewCode', '51s01'); await page.waitForTimeout(100);
+  let picks = await page.$$eval('[data-coatpick]', (bs) => bs.map((b) => b.getAttribute('data-coatpick')));
+  ok('a code shared by two coatings shows both', picks.length === 2 && picks.includes('OUTSIDE CLEAR BODY VARNISH') && picks.includes('OUTSIDE CLEAR END ENAMEL'), picks);
+  await page.fill('#llNewCode', '99999'); await page.waitForTimeout(100);
+  ok('an unknown code says so and offers the no-code list', /No coating has the code "99999"/.test(await page.textContent('#llNewHits')) && !!(await page.$('[data-coatpick="WAX ONLY"]')));
+  await page.fill('#llNewCode', '51S28AA'); await page.waitForTimeout(100);
+  picks = await page.$$eval('[data-coatpick]', (bs) => bs.map((b) => b.getAttribute('data-coatpick')));
+  ok('one coating for the code, listed once (it has two sizes)', picks.length === 1 && picks[0] === 'OUTSIDE SIZE COAT', picks);
+  await page.click('[data-coatpick="OUTSIDE SIZE COAT"]'); await page.waitForTimeout(100);
+  ok('the picked coating shows with its chem code', (await page.textContent('#view')).includes('✓ OUTSIDE SIZE COAT') && (await page.textContent('#view')).includes('51S28AA'));
+  await page.click('#llNewStart'); await page.waitForTimeout(100);
+  ok('no customer: not started', calls.filter((c) => c.fn === 'createLithoPass').length === 0 && /Enter the customer/.test(await page.textContent('#toast')));
+  await page.fill('#llCust', 'G/P'); await page.click('#llNewStart'); await page.waitForTimeout(100);
+  ok('G/P is not a customer', calls.filter((c) => c.fn === 'createLithoPass').length === 0 && /not G\/P/.test(await page.textContent('#toast')));
+  await page.click('[data-llcust="Cora Beverages"]'); await page.waitForTimeout(50);
+  ok('a recent customer is one tap', (await page.$eval('#llCust', (el) => el.value)) === 'Cora Beverages');
+  await page.click('#llNewStart'); await page.waitForTimeout(250);
+  const cp = calls.filter((c) => c.fn === 'createLithoPass');
+  ok('Start pass sends the line, coating, customer and name', cp.length === 1 && cp[0].args[0] === 'Litho Line 1' && cp[0].args[1].item === 'OUTSIDE SIZE COAT' && cp[0].args[1].chemCode === '51S28AA' &&
+    cp[0].args[2] === 'Cora Beverages' && cp[0].args[3] === 'Worker', cp.map((c) => c.args));
+  const v = await page.textContent('#view');
+  ok('the running pass shows, and the scan box is ready', v.includes('Running now') && v.includes('Cora Beverages') && v.includes('Started 2026-12-14 07:05') && (await page.evaluate(() => document.activeElement && document.activeElement.id === 'llScan')));
+  await page.click('#llNewBtn'); await page.waitForSelector('#llNewCode');
+  ok('a new pass says it ends the running one', /ends the pass running now \(OUTSIDE SIZE COAT for Cora Beverages\)/.test(await page.textContent('#view')));
+  await page.click('#llNewCancel'); await page.waitForTimeout(50);
+  ok('Cancel goes back to the running pass', !!(await page.$('#llScan')));
+  await page.click('#backBtn'); await page.waitForTimeout(100);
+  await enterLitho(page, 'Worker');
+  ok('next time it goes straight to the remembered line', !(await page.$('[data-llline]')) && calls.filter((c) => c.fn === 'getLithoLine').length === 2);
+  await page.click('#llLineChange'); await page.waitForTimeout(50);
+  ok('Change line shows both lines, this one marked', (await page.$$('[data-llline]')).length === 2 && (await page.$eval('[data-llline="Litho Line 1"]', (b) => !b.classList.contains('secondary'))));
+  noErrors(calls);
+  await page.close();
+}
+
+// ---- 53. Scanning into a pass: Tested BW the first time (no skipping), the customer question, already in,
+//          traveler codes, Undo, a ticket that isn't in the app yet, and a pass that ended
+{ const pass = { passId: 'PASS-000003', line: 'Litho Line 1', item: 'OUTSIDE SIZE COAT', chemCode: '51S28AA', customer: 'Cora Beverages', createdAt: '2026-12-14 07:05:00', createdBy: 'Ann', status: 'Running', tickets: [] };
+  let all = [ticket('SKD-1', '100', 'Current'), ticket('SKD-2', '101', 'WIP', { customer: 'Dell Foods' }), ticket('SKD-3', '102', 'Pending', { jobId: 'PASS-000003' }),
+    ticket('SKD-4', '103', 'Current'), ticket('SKD-5', '104', 'Current'), ticket('SKD-U', '900', 'Used')];
+  let ended = false;
+  const tk = (sk, t, extra) => Object.assign({ skidId: sk, ticket: t, endUse: '603X408', bw: '75', testedBw: '', status: 'Pending', customer: 'Cora Beverages', item: pass.item,
+    group: '603X408,409,410,700,812', sub: '10-OUT', cost: 3, unpriced: false, approved: false, at: '2026-12-14 07:30:00' }, extra || {});
+  const added = (t) => { pass.tickets = [t].concat(pass.tickets.filter((x) => x.skidId !== t.skidId)); return R(t); };
+  const { page, calls } = await boot(Object.assign({}, base, {
+    getRateTree: () => R(RATE_L),
+    getAllTickets: () => R(all),
+    getLithoLine: () => R({ line: 'Litho Line 1', pass: JSON.parse(JSON.stringify(pass)), customers: ['Cora Beverages'] }),
+    lithoPassScan: (a) => {
+      if (ended) return { ok: false, error: 'This pass has ended. Go back to the line and scan into the pass running now.' };
+      const sk = a[1], o = a[2] || {};
+      if (sk === 'SKD-1') return o.testedBw ? added(tk('SKD-1', '100', { testedBw: o.testedBw })) : R({ ask: 'testedBw', skidId: 'SKD-1', ticket: '100', bw: '75' });
+      if (sk === 'SKD-2') return o.customerOk ? added(tk('SKD-2', '101', { testedBw: '74' })) : R({ ask: 'customer', skidId: 'SKD-2', ticket: '101', current: 'Dell Foods', customer: 'Cora Beverages' });
+      if (sk === 'SKD-3') return R({ already: true, skidId: 'SKD-3', ticket: '102', passId: a[0] });
+      if (sk === 'SKD-4') return added(tk('SKD-4', '103', { testedBw: '75.2' }));
+      if (sk === 'SKD-5') return added(tk('SKD-5', '104', { testedBw: '75.3' }));
+      if (sk === 'SKD-N') return o.testedBw ? added(tk('SKD-N', '5551', { testedBw: o.testedBw })) : R({ ask: 'testedBw', skidId: 'SKD-N', ticket: '5551', bw: '' });
+      return { ok: false, error: 'Skid not found: ' + sk };
+    },
+    removeFromLithoPass: (a) => { pass.tickets = pass.tickets.filter((x) => x.skidId !== a[1]); return R({ removed: true, skidId: a[1], ticket: '100', passId: a[0], status: 'Current', litho: 0 }); },
+    createManualTicket: (a) => { all = all.concat([ticket('SKD-N', a[0], 'Current')]); return R(card({ 'Skid ID': 'SKD-N', 'Ticket': a[0], 'Status': 'Current', 'Litho': '' })); },
+  }));
+  await page.evaluate(() => { try { localStorage.setItem('cscLithoLine', 'Litho Line 1'); } catch (e) {} });
+  await enterLitho(page, 'Worker');
+  await page.waitForSelector('#llScan'); await page.waitForTimeout(150);
+  const scans = () => calls.filter((c) => c.fn === 'lithoPassScan');
+  await page.fill('#llScan', '10'); await page.waitForTimeout(50);
+  const hits = await page.$$eval('[data-llpick]', (els) => els.map((e) => e.getAttribute('data-llpick')));
+  ok('typing lists Current, WIP and Pending tickets (not Used)', hits.join() === 'SKD-1,SKD-2,SKD-3,SKD-4,SKD-5', hits);
+  await page.fill('#llScan', '100'); await page.press('#llScan', 'Enter');
+  await page.waitForSelector('#modalPromptInput');
+  ok('a ticket\'s first scan asks its Tested BW', /Tested BW — ticket 100/.test(await page.textContent('#modalRoot')) && /ticket says 75/.test(await page.textContent('#modalRoot')));
+  ok('the Tested BW box gets the decimal keypad', (await page.$eval('#modalPromptInput', (el) => el.inputMode)) === 'decimal');
+  await page.click('#modalCancel'); await page.waitForTimeout(100);
+  ok('Cancel adds nothing (no skipping) and clears the box', scans().length === 1 && (await page.textContent('#llCount')) === '0' && (await page.$eval('#llScan', (el) => el.value)) === '');
+  await page.fill('#llScan', '100'); await page.press('#llScan', 'Enter');
+  await page.waitForSelector('#modalPromptInput');
+  await page.fill('#modalPromptInput', 'abc'); await page.click('#modalOk');
+  await page.waitForSelector('#modalPromptInput');
+  ok('not a number: asked again', /Enter a number/.test(await page.textContent('#modalRoot')) && scans().length === 2);
+  await page.fill('#modalPromptInput', '60'); await page.click('#modalOk');
+  await page.waitForSelector('#modalCancel');
+  ok('more than 15% off the ticket\'s BW: checked', /You entered 60 but the ticket says 75/.test(await page.textContent('#modalRoot')));
+  await page.click('#modalCancel');                    // No, fix it
+  await page.waitForSelector('#modalPromptInput');
+  await page.fill('#modalPromptInput', '74.6'); await page.click('#modalOk'); await page.waitForTimeout(250);
+  ok('the Tested BW goes with the scan', scans().length === 3 && scans()[2].args[1] === 'SKD-1' && scans()[2].args[2].testedBw === '74.6' && scans()[2].args[3] === 'Worker', scans().map((c) => c.args));
+  ok('the ticket is listed in the pass with its Tested BW', /100/.test(await page.textContent('#llTickets')) && /74\.6/.test(await page.textContent('#llTickets')) && (await page.textContent('#llCount')) === '1');
+  ok('it shows as Pending in the ticket list now', await page.evaluate(() => allCache.filter((t) => t.skidId === 'SKD-1')[0].status === 'Pending'));
+  // another customer's ticket
+  await page.fill('#llScan', '101'); await page.press('#llScan', 'Enter');
+  await page.waitForSelector('#modalCancel');
+  ok('a ticket for another customer asks first', /Ticket 101 is for Dell Foods/.test(await page.textContent('#modalRoot')) && /Change it to Cora Beverages\?/.test(await page.textContent('#modalRoot')));
+  await page.click('#modalCancel'); await page.waitForTimeout(100);
+  ok('No: it is not added', scans().length === 4 && !(await page.textContent('#llTickets')).includes('101'));
+  await page.fill('#llScan', '101'); await page.press('#llScan', 'Enter');
+  await page.waitForSelector('#modalOk'); await page.click('#modalOk'); await page.waitForTimeout(250);
+  ok('Yes: sent again with customerOk, and added', scans().length === 6 && scans()[5].args[2].customerOk === true && (await page.textContent('#llTickets')).includes('101'), scans().map((c) => c.args[2]));
+  await page.fill('#llScan', '102'); await page.press('#llScan', 'Enter'); await page.waitForTimeout(200);
+  ok('already in the pass: says so, adds nothing', /already in this pass/.test(await page.textContent('#toast')) && (await page.textContent('#llCount')) === '2');
+  // skid traveler codes
+  await page.click('#llScan');
+  await page.keyboard.type('103|OUTSIDE SIZE COAT 2026-12-14|51S28AA');
+  await page.waitForTimeout(250);
+  ok('a traveler code leaves just the ticket in the box', (await page.$eval('#llScan', (el) => el.value)) === '103');
+  await page.press('#llScan', 'Enter'); await page.waitForTimeout(250);
+  ok('…and Enter adds that ticket', scans().slice(-1)[0].args[1] === 'SKD-4' && (await page.textContent('#llTickets')).includes('103'));
+  await page.click('#llScan');
+  await page.keyboard.type('104|OUTSIDE SIZE COAT 2026-12-14|51S28AA'); await page.keyboard.press('Enter'); await page.waitForTimeout(250);
+  ok('a scanner that sends Enter right after the code adds the ticket too', scans().slice(-1)[0].args[1] === 'SKD-5' && (await page.textContent('#llTickets')).includes('104'));
+  // Undo
+  await page.click('[data-llundo="SKD-1"]'); await page.waitForSelector('#modalOk');
+  ok('Undo asks first', /Undo ticket 100\?/.test(await page.textContent('#modalRoot')));
+  await page.click('#modalOk'); await page.waitForTimeout(250);
+  const rm = calls.filter((c) => c.fn === 'removeFromLithoPass');
+  ok('Undo takes it out of the pass', rm.length === 1 && rm[0].args[0] === 'PASS-000003' && rm[0].args[1] === 'SKD-1' && rm[0].args[2] === 'Worker' &&
+    !(await page.textContent('#llTickets')).includes('74.6') && (await page.textContent('#llCount')) === '3', rm.map((c) => c.args));
+  // a ticket that isn't in the app yet
+  await page.fill('#llScan', '5551'); await page.press('#llScan', 'Enter');
+  await page.waitForSelector('#llAddNew');
+  ok('a ticket not in the app: checked once, then offered to add', /No ticket "5551"/.test(await page.textContent('#llHits')));
+  await page.click('#llAddNew'); await page.waitForSelector('#atTicket');
+  ok('Add Ticket opens with the number and the name filled in', (await page.$eval('#atTicket', (el) => el.value)) === '5551' && (await page.$eval('#atOperator', (el) => el.value)) === 'Worker');
+  await page.click('#backBtn'); await page.waitForTimeout(250);
+  ok('Back from it returns to the line', await page.evaluate(() => state.view === 'lithoLine') && !!(await page.$('#llScan')));
+  await page.fill('#llScan', '5551'); await page.press('#llScan', 'Enter');
+  await page.waitForSelector('#llAddNew'); await page.click('#llAddNew'); await page.waitForSelector('#atTicket');
+  await page.click('#saveAddTicketBtn');
+  await page.waitForSelector('#modalPromptInput');
+  ok('once added: back on the line and straight into the pass (Tested BW first)', (await page.evaluate(() => state.view === 'lithoLine')) && /ticket 5551/.test(await page.textContent('#modalRoot')));
+  await page.fill('#modalPromptInput', '75'); await page.click('#modalOk'); await page.waitForTimeout(250);
+  ok('…and it is in the pass', scans().slice(-1)[0].args[1] === 'SKD-N' && (await page.textContent('#llTickets')).includes('5551'));
+  // the pass ended (a new one was started)
+  ended = true;
+  const gl0 = calls.filter((c) => c.fn === 'getLithoLine').length;
+  await page.fill('#llScan', '100'); await page.press('#llScan', 'Enter');
+  await page.waitForSelector('#modalOk');
+  ok('a pass that has ended: said plainly', /This pass has ended/.test(await page.textContent('#modalRoot')));
+  await page.click('#modalOk'); await page.waitForTimeout(250);
+  ok('…and the line reloads', calls.filter((c) => c.fn === 'getLithoLine').length === gl0 + 1);
+  noErrors(calls);
+  await page.close();
+}
+
+// ---- 54. Foreman Review: passes by line and day; a pass's tickets; fix the coating, the customer or one ticket;
+//          Remove; Approve ($0 asks first); old jobs from before passes
+{ const ymd = (d) => d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+  const tday = ymd(new Date()), yday = ymd(new Date(Date.now() - 86400000));
+  const P2 = { passId: 'PASS-000002', line: 'Litho Line 1', customer: 'Cora Beverages', item: 'OUTSIDE SIZE COAT', chemCode: '51S28AA', date: tday, createdAt: tday + ' 07:05:00', createdBy: 'Worker', status: 'Running', count: 2, waiting: 2, unpriced: 1, cost: 3 };
+  const P1 = { passId: 'PASS-000001', line: 'Litho Line 3', customer: 'Dell Foods', item: 'OUTSIDE CLEAR BODY VARNISH', chemCode: '51S01AB', date: yday, createdAt: yday + ' 13:00:00', createdBy: 'Worker', status: 'Ended', count: 1, waiting: 1, unpriced: 0, cost: 4 };
+  const tks = () => [
+    { skidId: 'SKD-1', ticket: '100', endUse: '603X408', bw: '75', testedBw: '74.6', status: 'Pending', customer: 'Cora Beverages', item: 'OUTSIDE SIZE COAT', group: '603X408,409,410,700,812', sub: '10-OUT', cost: 3, unpriced: false, approved: false },
+    { skidId: 'SKD-2', ticket: '101', endUse: 'ODD', bw: '75', testedBw: '', status: 'Pending', customer: 'Cora Beverages', item: 'OUTSIDE SIZE COAT', group: 'NEEDS SIZE', sub: '', cost: 0, unpriced: true, approved: false },
+  ];
+  const detail = () => R({ pass: Object.assign({}, P2, { tickets: tks() }), customers: ['Cora Beverages', 'Dell Foods'] });
+  const { page, calls } = await boot(Object.assign({}, base, {
+    getRateTree: () => R(RATE_L),
+    getLithoReview: () => R({ passes: [P2, P1], oldJobs: [{ jobId: 'JOB-000004', description: 'Blue run', coatings: 'SIZE', ticketCount: 1, createdAt: '2026-12-01', createdBy: 'Alex' },
+      { jobId: 'JOB-000005', description: 'Empty run', coatings: 'SIZE', ticketCount: 0, createdAt: '2026-12-02', createdBy: 'Alex' }] }),
+    getLithoPassDetail: () => detail(),
+    fixLithoPass: () => detail(),
+    fixLithoPassTicket: () => detail(),
+    removeFromLithoPass: (a) => R({ removed: true, skidId: a[1], ticket: '100', passId: a[0], status: 'Current', litho: 0 }),
+    approveLithoPass: (a) => R({ passId: a[0], tickets: 2, wip: 1, waitingElsewhere: 1 }),
+    getTicketCard: () => R(card({ 'Skid ID': 'SKD-1', 'Ticket': '100', 'Status': 'Pending', 'Litho': '3', 'Job ID': 'PASS-000002' })),
+    getJobDetail: (a) => R({ jobId: a[0], description: a[0] === 'JOB-000005' ? 'Empty run' : 'Blue run', status: 'Pending', createdBy: 'Alex', createdAt: '2026-12-01',
+      coatings: [{ group: '603X408', sub: '10-OUT', item: 'SIZE' }], tickets: a[0] === 'JOB-000005' ? [] : [{ skidId: 'SKD-9', ticket: '909', bw: '75', testedBw: '', status: 'Pending', litho: 2 }] }),
+    approveJob: () => R({ ok: true }),
+  }));
+  await enterLitho(page, 'Alex');
+  await page.click('#reviewBtn'); await page.waitForTimeout(250);
+  let v = await page.textContent('#view');
+  ok('passes grouped by line, Line 3 first', v.indexOf('Litho Line 3') !== -1 && v.indexOf('Litho Line 3') < v.indexOf('Litho Line 1') && v.indexOf('Dell Foods') < v.indexOf('Cora Beverages'), v);
+  ok('a pass row: coating · chem, customer, tickets, cost, running, unpriced ⚠', /OUTSIDE SIZE COAT · 51S28AA/.test(v) && /PASS-000002 · 2 ticket\(s\) · \$3\.00 · running now/.test(v) && /1 with no price yet/.test(v), v);
+  ok('old jobs listed separately', /Old jobs \(from before passes\)/.test(v) && v.includes('Blue run'));
+  await page.click('[data-lrpass="PASS-000002"]'); await page.waitForSelector('#lpApprove');
+  v = await page.textContent('#view');
+  ok('the pass: tickets with End Use, BW, Tested BW, size and price', /End Use 603X408 · BW 75 · Tested BW 74\.6/.test(v) && /10-OUT · \$3\.00/.test(v) && /No price yet/.test(v), v);
+  // the coating for the whole pass
+  await page.click('#lpCoatBtn'); await page.waitForSelector('#lpCoatCode');
+  await page.fill('#lpCoatCode', '51S01'); await page.waitForTimeout(100);
+  await page.click('[data-coatpick="OUTSIDE CLEAR BODY VARNISH"]'); await page.waitForSelector('#modalOk');
+  ok('changing the coating asks first', /from OUTSIDE SIZE COAT to OUTSIDE CLEAR BODY VARNISH/.test(await page.textContent('#modalRoot')));
+  await page.click('#modalOk'); await page.waitForTimeout(250);
+  let fx = calls.filter((c) => c.fn === 'fixLithoPass');
+  ok('…then fixes the whole pass', fx.length === 1 && fx[0].args[0] === 'PASS-000002' && fx[0].args[1].item === 'OUTSIDE CLEAR BODY VARNISH' && fx[0].args[1].chemCode === '51S01AB' && fx[0].args[2] === 'Alex', fx.map((c) => c.args));
+  // the customer
+  await page.click('#lpCustBtn'); await page.waitForSelector('#lpCust');
+  await page.fill('#lpCust', 'gp'); await page.click('#lpCustSave'); await page.waitForTimeout(100);
+  ok('G/P refused as the customer', calls.filter((c) => c.fn === 'fixLithoPass').length === 1);
+  await page.fill('#lpCust', 'Dell Foods'); await page.click('#lpCustSave'); await page.waitForTimeout(250);
+  fx = calls.filter((c) => c.fn === 'fixLithoPass');
+  ok('the customer fixed for the whole pass', fx.length === 2 && JSON.stringify(fx[1].args[1]) === JSON.stringify({ customer: 'Dell Foods' }), fx.map((c) => c.args));
+  // one ticket: its size and Tested BW
+  await page.click('[data-lpfix="SKD-2"]'); await page.waitForSelector('#lpGroup');
+  const groups = await page.$$eval('#lpGroup option', (os) => os.map((o) => o.value).filter(Boolean));
+  ok('sizes offered: the ones the coating is priced on (not the flat group)', JSON.stringify(groups) === JSON.stringify(['603X408,409,410,700,812']), groups);
+  await page.selectOption('#lpGroup', '603X408,409,410,700,812'); await page.waitForTimeout(50);
+  const subs = await page.$$eval('#lpSub option', (os) => os.map((o) => o.value).filter(Boolean));
+  ok('#OUT choices, highest first', JSON.stringify(subs) === JSON.stringify(['10-OUT', '5-OUT']), subs);
+  await page.selectOption('#lpSub', '5-OUT');
+  await page.fill('#lpTested', '74.9');
+  await page.click('#lpTkSave'); await page.waitForTimeout(250);
+  const ft = calls.filter((c) => c.fn === 'fixLithoPassTicket');
+  ok('only what changed is sent for the ticket', ft.length === 1 && ft[0].args[1] === 'SKD-2' && JSON.stringify(ft[0].args[2]) === JSON.stringify({ group: '603X408,409,410,700,812', sub: '5-OUT', testedBw: '74.9' }), ft.map((c) => c.args));
+  // Remove
+  await page.click('[data-lprm="SKD-1"]'); await page.waitForSelector('#modalOk');
+  await page.click('#modalOk'); await page.waitForTimeout(250);
+  const rm = calls.filter((c) => c.fn === 'removeFromLithoPass');
+  ok('Remove takes a ticket out of the pass', rm.length === 1 && rm[0].args[0] === 'PASS-000002' && rm[0].args[1] === 'SKD-1' && rm[0].args[2] === 'Alex', rm.map((c) => c.args));
+  // a ticket's card, and Back
+  const nd = calls.filter((c) => c.fn === 'getLithoPassDetail').length;
+  await page.click('[data-lpopen="SKD-1"]'); await page.waitForTimeout(250);
+  ok('a ticket number opens its card, which says it waits for the foreman', (await page.evaluate(() => state.view === 'card')) && /Coated in pass PASS-000002, waiting for the foreman/.test(await page.textContent('#view')));
+  await page.click('#backBtn'); await page.waitForTimeout(250);
+  ok('Back from the card returns to the pass', (await page.evaluate(() => state.view === 'lithoPass')) && calls.filter((c) => c.fn === 'getLithoPassDetail').length === nd + 1);
+  // Approve
+  await page.click('#lpApprove'); await page.waitForSelector('#modalOk');
+  ok('approving with an unpriced ticket warns about $0', /no price yet/.test(await page.textContent('#modalRoot')) && (await page.textContent('#modalOk')) === 'Approve at $0');
+  await page.click('#modalCancel'); await page.waitForTimeout(50);
+  ok('Go back: nothing approved', calls.filter((c) => c.fn === 'approveLithoPass').length === 0);
+  await page.click('#lpApprove'); await page.waitForSelector('#modalOk'); await page.click('#modalOk'); await page.waitForTimeout(250);
+  const ap = calls.filter((c) => c.fn === 'approveLithoPass');
+  ok('Approve sends the pass and the foreman', ap.length === 1 && ap[0].args[0] === 'PASS-000002' && ap[0].args[1] === 'Alex', ap.map((c) => c.args));
+  ok('says how many went to WIP and how many still wait', /1 ticket\(s\) went to WIP\. 1 still wait for another pass\./.test(await page.textContent('#modalRoot')));
+  const nr = calls.filter((c) => c.fn === 'getLithoReview').length;
+  await page.click('#modalOk'); await page.waitForTimeout(250);
+  ok('…then back to the list', (await page.evaluate(() => state.view === 'lithoReview')) && calls.filter((c) => c.fn === 'getLithoReview').length === nr + 1);
+  // an old job
+  await page.click('[data-lrjob="JOB-000004"]'); await page.waitForSelector('#approveJobBtn');
+  v = await page.textContent('#view');
+  ok('old job: its tickets with Remove and Approve — no adding tickets or coatings', v.includes('909') && !!(await page.$('[data-remove="SKD-9"]')) && !(await page.$('#showAddTicketBtn')) && !(await page.$('#jrAddCoatingBtn')) && !v.includes('Add a coating') && !(await page.$('#deleteJobBtn')));
+  await page.click('#approveJobBtn'); await page.waitForSelector('#modalOk'); await page.click('#modalOk'); await page.waitForTimeout(250);
+  const aj = calls.filter((c) => c.fn === 'approveJob');
+  ok('old job approved under the signed-in name', aj.length === 1 && aj[0].args[0] === 'JOB-000004' && aj[0].args[1] === 'Alex', aj.map((c) => c.args));
+  await page.click('#modalOk'); await page.waitForTimeout(250);
+  ok('…then back to Foreman Review', await page.evaluate(() => state.view === 'lithoReview'));
+  await page.click('[data-lrjob="JOB-000005"]'); await page.waitForTimeout(250);
+  ok('an empty old job can be deleted', !!(await page.$('#deleteJobBtn')) && !(await page.$('#approveJobBtn')));
+  await page.click('#backBtn'); await page.waitForTimeout(250);
+  ok('Back from an old job returns to Foreman Review', await page.evaluate(() => state.view === 'lithoReview'));
+  noErrors(calls);
+  await page.close();
+}
+
+// ---- 55. A Worker not updated yet: a plain message instead of "Unknown function"; the line in Spanish
+{ let broken = true;
+  const running = { passId: 'PASS-000003', line: 'Litho Line 3', item: 'OUTSIDE SIZE COAT', chemCode: '51S28AA', customer: 'Cora Beverages', createdAt: '2026-12-14 07:05:00', createdBy: 'Ann', status: 'Running', tickets: [] };
+  const { page, calls } = await boot(Object.assign({}, base, {
+    getRateTree: () => R(RATE_L),
+    getLithoLine: () => (broken ? { ok: false, error: 'Unknown function: getLithoLine' } : R({ line: 'Litho Line 3', pass: running, customers: [] })),
+    getLithoReview: () => ({ ok: false, error: 'Unknown function: getLithoReview' }),
+  }));
+  await page.evaluate(() => { try { localStorage.setItem('cscLithoLine', 'Litho Line 3'); } catch (e) {} });
+  await enterLitho(page, 'Worker');
+  let v = await page.textContent('#view');
+  ok('the line says the server needs an update (not "Unknown function")', /server needs an update first/.test(v) && /worker\.js/.test(v) && !v.includes('Unknown function'), v);
+  ok('…with Try again', !!(await page.$('#llRetry')));
+  await page.evaluate(() => { lithoUser = LITHO_USERS[0]; openLithoReview(); }); await page.waitForTimeout(200);
+  ok('Foreman Review says the same', /server needs an update first/.test(await page.textContent('#view')));
+  await page.evaluate(() => setLang('es'));
+  await page.evaluate(() => { lithoUser = LITHO_USERS[3]; openLithoLine(); }); await page.waitForTimeout(200);
+  ok('in Spanish too', /Primero hay que actualizar el servidor/.test(await page.textContent('#view')));
+  broken = false;
+  await page.click('#llRetry'); await page.waitForTimeout(250);
+  v = await page.textContent('#view');
+  ok('the line screen in Spanish', v.includes('Corriendo ahora') && v.includes('Escanee o escriba un ticket') && v.includes('Nuevo pase'), v);
+  noErrors(calls);
+  await page.close();
+}
+
+// ---- 56. Skid traveler codes in every ticket box: only the part before the first "|" is used
+{ const src = (await import('node:fs')).readFileSync(new URL('../Index.HTML', import.meta.url), 'utf8');
+  ok('every ticket scan box is marked data-scan', ['id="mwAddInput" data-scan', 'id="usedAddInput" data-scan', 'id="lbSearch" data-scan', 'id="llScan" data-scan', "'\" data-scan placeholder=\"Search by ticket number"].every((s) => src.includes(s)));
+  const { page, calls } = await boot(Object.assign({}, base, {
+    getAllTickets: () => R([ticket('SKD-A', 'A1', 'Current'), ticket('SKD-B', 'B2', 'Current')]),
+  }));
+  await enterLitho(page, 'Alex');
+  await page.waitForTimeout(200);
+  await page.click('#mainSearch');
+  await page.keyboard.type('A1|OUTSIDE SIZE COAT 2026-12-14|51S28AA');
+  await page.waitForTimeout(300);
+  ok('main search: the box keeps just the ticket', (await page.$eval('#mainSearch', (el) => el.value)) === 'A1');
+  ok('…and finds it', (await page.textContent('#allListContainer')).includes('A1') && !(await page.textContent('#allListContainer')).includes('B2'));
+  ok('the whole code never reached the list (no reload for it)', calls.filter((c) => c.fn === 'getAllTickets').length === 1);
+  await page.evaluate(() => renderUsedHome()); await page.waitForSelector('#usedAddInput');
+  await page.click('#usedAddInput');
+  await page.keyboard.type('B2|OUTSIDE SIZE COAT 2026-12-14|51S28AA'); await page.keyboard.press('Enter'); await page.waitForTimeout(300);
+  ok('Used in Production: Enter right after a traveler code adds the ticket', (await page.textContent('#usedListBox')).includes('B2'));
+  noErrors(calls);
   await page.close();
 }
 

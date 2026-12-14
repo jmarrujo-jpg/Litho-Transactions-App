@@ -157,6 +157,7 @@ const TICKET_NUMERIC_COLS = { 'QTY/LOAD': true, 'Weight': true, 'Spoilage': true
 const READ_ONLY_FNS = new Set(['getRateTree', 'getAllTickets', 'getUsedTickets', 'getOperatorNames', 'getTicketCard',
   'getJobsForDate', 'getOpenJobs', 'getJobDetail', 'getProductionRuns', 'getRunDetail', 'getRawTable', 'getSlitterSessions',
   'getSlitterDetail', 'getMasterSheet', 'getSkidHistory', 'getReceivers', 'getMaterials', 'getMaterialLoads', 'getDriveMatches', 'getLithoReport', 'getMetalsReport', 'getDepartmentReport', 'getAccessExport', 'getUseTrace', 'getSeamerEnds', 'getActiveCount', 'getCountHistory', 'getCoilLabelNext',
+  'getLithoLine', 'getLithoPassDetail', 'getLithoReview',
   'snapshotCurrentWip']);   // the snapshot only READS the live sheet (it writes to the separate snapshots file)
 const LOCK_MAX_HOLD_MS = 120000;   // a write stuck longer than this stops blocking the ones behind it
 let lockChain = Promise.resolve();
@@ -430,6 +431,25 @@ async function handle(fn, args, env) {
       return approveJob(sheets, args[0], args[1], args[2]);
     case 'deleteJob': // (jobId, operator, opId)
       return deleteJob(sheets, args[0], args[1], args[2]);
+    // ---- litho passes (the line's coating runs; see LITHO PASSES) ----
+    case 'getLithoLine': // (line) -> {line, pass (running, with tickets) | null, customers}
+      return getLithoLine(sheets, args[0]);
+    case 'createLithoPass': // (line, {item, chemCode}, customer, operator, opId) ends the line's last pass
+      return createLithoPass(sheets, args[0], args[1], args[2], args[3], args[4]);
+    case 'lithoPassScan': // (passId, skidId, {testedBw, customerOk}, operator, opId) -> ticket | {ask} | {already}
+      return lithoPassScan(sheets, args[0], args[1], args[2], args[3], args[4]);
+    case 'removeFromLithoPass': // (passId, skidId, operator, opId) undo a scan / take a ticket out
+      return removeFromLithoPass(sheets, args[0], args[1], args[2], args[3]);
+    case 'getLithoReview': // () -> {passes waiting, oldJobs}
+      return getLithoReview(sheets);
+    case 'getLithoPassDetail': // (passId) -> {pass with tickets, customers}
+      return getLithoPassDetail(sheets, args[0]);
+    case 'approveLithoPass': // (passId, operator, opId)
+      return approveLithoPass(sheets, args[0], args[1], args[2]);
+    case 'fixLithoPass': // (passId, {customer?, item?, chemCode?}, operator, opId)
+      return fixLithoPass(sheets, args[0], args[1], args[2], args[3]);
+    case 'fixLithoPassTicket': // (passId, skidId, {group?, sub?, customer?, testedBw?}, operator, opId)
+      return fixLithoPassTicket(sheets, args[0], args[1], args[2], args[3], args[4]);
     // ---- production ----
     case 'getProductionRuns': // (dateStr, scope)
       return getProductionRuns(sheets, args[0], args[1]);
@@ -1003,7 +1023,7 @@ async function getAllTickets(sheets) {
     cs: String(o['C/S'] || o['Coil/Sheet'] || '').trim(), splitOf: o['Split Of'] || '', comments: o['Comments'] || '',
     carryOver: num(o['Carry Over']), carryLine: o['Carry Over Line'] || '', carryDate: toYMD(o['Carry Over Date']),
     missingOn: toYMD(o['Missing At']), missingBy: o['Missing By'] || '',
-    usedOn: toYMD(usedAt(o)),
+    usedOn: toYMD(usedAt(o)), customer: String(o['Customer'] || '').trim(), jobId: String(o['Job ID'] || '').trim(),
   }));
 }
 
@@ -1049,16 +1069,23 @@ function familyOf(rows, ticket) {
   return { base, members };
 }
 
+// A coating row (not an event or a void): a size/group and a cost — or a coating scanned into a
+// litho pass, which counts even at $0 while its size isn't known yet (see LITHO PASSES).
+function isCoatRow(h) { return String(h.group || '').trim() !== '' && (num(h.passTotal) > 0 || isPassId(h.jobId)); }
+// approved: a pass coating the foreman approved ('APPROVED#<pass>:' row). Coatings from jobs and
+// the ticket card don't use it.
 function activeCoatings(history) {
-  const voided = {};
+  const voided = {}, approved = {};
   let removedAt = 0;   // taking a ticket off a job voids every coat logged before that
   (history || []).forEach((h) => {
     const m = /^VOID#(\d+):/.exec(String(h.notes || '')); if (m) voided[m[1]] = true;
+    const a = /^APPROVED#(\d+):/.exec(String(h.notes || '')); if (a) approved[a[1]] = true;
     if (String(h.item || '') === 'REMOVED FROM JOB (VOID)' && num(h.passNumber) > removedAt) removedAt = num(h.passNumber);
   });
-  return (history || []).filter((h) => String(h.group || '').trim() !== '' && num(h.passTotal) > 0 && !voided[String(h.passNumber)] && num(h.passNumber) > removedAt)
+  return (history || []).filter((h) => isCoatRow(h) && !voided[String(h.passNumber)] && num(h.passNumber) > removedAt)
     .map((h) => ({ passNumber: h.passNumber, group: h.group, sub: h.sub, item: h.item, chemCode: h.chemCode, cost: num(h.passTotal),
-      date: toYMD(h.timestamp), by: h.operator || '', jobName: h.jobName || '', jobId: h.jobId || '', jobPass: h.jobPass || 0, lots: h.lots || '' }));
+      date: toYMD(h.timestamp), at: String(h.timestamp || ''), by: h.operator || '', jobName: h.jobName || '', jobId: h.jobId || '', jobPass: h.jobPass || 0, lots: h.lots || '',
+      approved: !!approved[String(h.passNumber)], row: h.row || 0 }));
 }
 function txOut(r) {
   return {
@@ -1091,18 +1118,18 @@ async function getTicketCard(sheets, skidId) {
 async function getJobsForDate(sheets, dateStr) {
   const { rows } = await readObjects(sheets, JOBS, true);
   const target = dateStr || todayYMD();
-  return rows.filter((o) => o['Job ID']).filter((o) => toYMD(o['Created At']) === target).map((o) => ({
+  return rows.filter((o) => o['Job ID'] && !isPassRow(o)).filter((o) => toYMD(o['Created At']) === target).map((o) => ({
     jobId: o['Job ID'], createdBy: o['Created By'], createdAt: toYMD(o['Created At']),
     description: o['Description'], coatings: o['Coatings'], ticketCount: o['Ticket Count'], status: o['Status'],
   }));
 }
-// Jobs newest first, across all dates. Pending only by default (powers the "open jobs" tiles on
-// the main Litho screen and the Review Jobs list); pass includeApproved to also return approved
-// jobs (Review Jobs "All" view). Carries both the created date and the approved ("ran") date.
+// Jobs newest first, across all dates. Pending only by default; pass includeApproved to also
+// return approved jobs. Carries both the created date and the approved ("ran") date. The line's
+// passes live on the same tab but aren't jobs (see getLithoReview).
 async function getOpenJobs(sheets, includeApproved) {
   const { rows } = await readObjects(sheets, JOBS, true);
   return rows
-    .filter((o) => o['Job ID'] && (includeApproved || String(o['Status'] || '').trim() !== 'Approved'))
+    .filter((o) => o['Job ID'] && !isPassRow(o) && (includeApproved || String(o['Status'] || '').trim() !== 'Approved'))
     .map((o) => ({
       jobId: o['Job ID'], createdBy: o['Created By'], createdAt: toYMD(o['Created At']),
       approvedAt: o['Approved At'] ? toYMD(o['Approved At']) : '',
@@ -1742,11 +1769,27 @@ async function editTicketCoating(sheets, skidId, passNumber, group, sub, item, o
   const currentLitho = num(ctx.obj['Litho']);
   const afterNew = resumed ? currentLitho : Math.round((currentLitho - oldCost + newCost) * 100) / 100;
   const afterVoid = Math.round((afterNew - newCost) * 100) / 100;
-  const ticket = ctx.obj['Ticket'], jobId = ctx.obj['Job ID'] || '';
+  // A litho pass coating stays in its own pass (not whatever job the ticket is on now).
+  const passCoat = isPassId(ctx.target.jobId);
+  const ticket = ctx.obj['Ticket'], jobId = passCoat ? String(ctx.target.jobId).trim() : (ctx.obj['Job ID'] || '');
+  const jobName = passCoat ? (ctx.target.jobName || jobId) : jobId;
   if (!resumed) await stampCells(sheets, MASTER, ctx.row, ctx.map, { 'Litho': afterNew, 'Last Updated At': nowStamp(), 'Last Updated By': operator || '', 'Last Op ID': opId || '' });
   if (!(await opAlreadyDone(sheets, subOp(opId, 'new')))) {
-    await logCoatingTx(sheets, { skidId, ticket, passNumber: ctx.nextPass + 1, operator, group, sub, item, match, runningTotal: afterNew, notes: 'Correction of pass ' + passNumber, jobName: jobId, jobId,
-      extra: ctx.target.jobPass ? { 'Job Pass': ctx.target.jobPass, 'Material Lots': ctx.target.lots || '' } : null }, subOp(opId, 'new'));
+    if (passCoat && ctx.target.approved) {
+      // Approved by the foreman already: the correction stays approved (it and its approval land together).
+      const ts = nowStamp(), np = ctx.nextPass + 1;
+      await appendTxRows(sheets, [
+        { 'Timestamp': ts, 'Ticket': ticket, 'Pass Number': np, 'Operator': operator || '', 'Group': group, 'Sub-Variant': sub || '', 'Item': item,
+          'Chem Code': match.chemCode || '', 'Application Cost': match.appCost, 'Line Cost': match.lineCost, 'Pass Total Cost': match.totalCost,
+          'Running Total After Pass': afterNew, 'Notes': 'Correction of pass ' + passNumber, 'Job Name': jobName, 'Job ID': jobId, 'Skid ID': skidId, 'Op ID': subOp(opId, 'new') || autoOpId() },
+        { 'Timestamp': ts, 'Ticket': ticket, 'Pass Number': 0, 'Operator': operator || '', 'Group': '', 'Sub-Variant': '', 'Item': 'PASS APPROVED', 'Chem Code': '',
+          'Application Cost': 0, 'Line Cost': 0, 'Pass Total Cost': 0, 'Running Total After Pass': afterNew,
+          'Notes': 'APPROVED#' + np + ': ' + item + ' for ' + jobName + ' (' + jobId + '), corrected on the ticket', 'Job Name': jobName, 'Job ID': jobId, 'Skid ID': skidId, 'Op ID': subOp(opId, 'ok') || autoOpId() },
+      ], await opIdSet(sheets));
+    } else {
+      await logCoatingTx(sheets, { skidId, ticket, passNumber: ctx.nextPass + 1, operator, group, sub, item, match, runningTotal: afterNew, notes: 'Correction of pass ' + passNumber, jobName, jobId,
+        extra: ctx.target.jobPass ? { 'Job Pass': ctx.target.jobPass, 'Material Lots': ctx.target.lots || '' } : null }, subOp(opId, 'new'));
+    }
   }
   await appendTx(sheets, { 'Timestamp': nowStamp(), 'Ticket': ticket, 'Pass Number': ctx.nextPass, 'Operator': operator || '',
     'Group': '', 'Sub-Variant': '', 'Item': 'COATING CHANGED (VOID)', 'Chem Code': '', 'Application Cost': 0, 'Line Cost': 0,
@@ -1759,6 +1802,12 @@ async function editTicketCoating(sheets, skidId, passNumber, group, sub, item, o
 async function removeTicketCoating(sheets, skidId, passNumber, operator, opId) {
   if (await opAlreadyDone(sheets, opId)) return { duplicate: true, skidId };
   const ctx = await loadCoatingForEdit(sheets, skidId, passNumber);
+  // A litho pass coating comes off the way Foreman Review takes it off: the ticket's status,
+  // customer and the pass's count follow.
+  if (isPassId(ctx.target.jobId)) {
+    await removeFromLithoPass(sheets, ctx.target.jobId, skidId, operator, opId);
+    return getTicketCard(sheets, skidId);
+  }
   const oldCost = num(ctx.target.cost);
   const resumed = stampedBy(ctx.obj, opId);
   const afterVoid = resumed ? num(ctx.obj['Litho']) : Math.round((num(ctx.obj['Litho']) - oldCost) * 100) / 100;
@@ -1813,6 +1862,7 @@ async function jobAddTicket(sheets, jobId, skidId, sheetsRun, isPartialSkid, lit
   const jobs = await readTab(sheets, JOBS);
   const job = jobs.rows.filter((o) => String(o['Job ID']).trim() === String(jobId).trim())[0];
   if (!job) throw new Error('Job not found: ' + jobId);
+  if (isPassRow(job)) throw new Error(jobId + ' is a litho pass — change it in Foreman Review.');
   if (String(job['Status']) === 'Approved') throw new Error('Job ' + jobId + ' is approved and locked.');
   let recipe = []; try { recipe = JSON.parse(job['Coatings JSON'] || '[]') || []; } catch (e) { recipe = []; }
   if (!recipe.length) throw new Error('Job ' + jobId + ' has no coatings.');
@@ -1878,6 +1928,7 @@ async function addCoatingToJob(sheets, jobId, coating, operator, opId) {
   const jobs = await readTab(sheets, JOBS);
   const job = jobs.rows.filter((o) => String(o['Job ID']).trim() === String(jobId).trim())[0];
   if (!job) throw new Error('Job not found: ' + jobId);
+  if (isPassRow(job)) throw new Error(jobId + ' is a litho pass — change it in Foreman Review.');
   if (String(job['Status']) === 'Approved') throw new Error('Job is approved and locked.');
   let recipe = []; try { recipe = JSON.parse(job['Coatings JSON'] || '[]') || []; } catch (e) { recipe = []; }
   if (isPassJob(recipe)) throw new Error('This job runs pass by pass — finish the pass and start the next one instead.');
@@ -1979,6 +2030,7 @@ async function passJob(sheets, jobId) {
   const jobs = await readTab(sheets, JOBS);
   const job = jobs.rows.filter((o) => String(o['Job ID']).trim() === String(jobId).trim())[0];
   if (!job) throw new Error('Job not found: ' + jobId);
+  if (isPassRow(job)) throw new Error(jobId + ' is a litho pass — change it in Foreman Review.');
   if (String(job['Status']) === 'Approved') throw new Error('Job ' + jobId + ' is approved and locked.');
   let recipe = []; try { recipe = JSON.parse(job['Coatings JSON'] || '[]') || []; } catch (e) { recipe = []; }
   if (!isPassJob(recipe)) throw new Error('Job ' + jobId + ' puts every coating on at once — use Add Coating instead.');
@@ -2072,6 +2124,7 @@ async function removeTicketFromJob(sheets, jobId, skidId, operator, opId) {
   const jobs = await readTab(sheets, JOBS);
   const job = jobs.rows.filter((o) => String(o['Job ID']).trim() === String(jobId).trim())[0];
   if (!job) throw new Error('Job not found: ' + jobId);
+  if (isPassRow(job)) throw new Error(jobId + ' is a litho pass — change it in Foreman Review.');
   if (String(job['Status']) === 'Approved') throw new Error('Job is approved and locked.');
   const master = await withLastOpCol(sheets, await readTab(sheets, MASTER));
   const obj = master.rows.filter((o) => String(o['Skid ID']).trim() === String(skidId).trim())[0];
@@ -2112,6 +2165,7 @@ async function approveJob(sheets, jobId, operator, opId) {
   const jobs = await readTab(sheets, JOBS);
   const job = jobs.rows.filter((o) => String(o['Job ID']).trim() === String(jobId).trim())[0];
   if (!job) throw new Error('Job not found: ' + jobId);
+  if (isPassRow(job)) throw new Error(jobId + ' is a litho pass — change it in Foreman Review.');
   if (String(job['Status']) === 'Approved') return getJobDetail(sheets, jobId);
   const master = await withLastOpCol(sheets, await readTab(sheets, MASTER));
   for (const o of master.rows) {
@@ -2125,6 +2179,570 @@ async function approveJob(sheets, jobId, operator, opId) {
   }
   await stampCells(sheets, JOBS, job.__row, jobs.map, { 'Status': 'Approved', 'Approved At': nowStamp(), 'Approved By': operator || '' });
   return getJobDetail(sheets, jobId);
+}
+
+// ================= LITHO PASSES (the line's own coating runs) =========================
+// The line coats in runs: set up one coating, run the sheets, set up the next. Each run is a
+// "pass" the operator starts at the line: the chem code they write on the ticket picks the
+// coating, and the customer the run is for is required (never G/P: every coat has a purpose).
+// Then they scan every ticket that goes through. A scan coats the ticket at once — Pending, priced
+// by its End Use (the size) at the highest #OUT — and the first time a ticket is ever scanned it
+// needs its Tested BW (once per ticket, never skipped). Something new — another coating or
+// customer — is a new pass; starting one ends the line's last. The foreman reviews the passes,
+// fixes the coating, customer, size or Tested BW, takes out a wrong ticket, and approves. A ticket
+// goes to WIP once every pass it is in is approved.
+//
+// A pass is a Litho Jobs row: Kind 'Pass', Job ID PASS-000001, Line, Description = the customer,
+// Status Running / Ended, Coatings JSON [{item, chemCode}]. A ticket is in a pass while it has a
+// live coating row with that Job ID. Approving writes a 'PASS APPROVED' row naming the coating's
+// pass number ('APPROVED#<n>:'), so a coating changed after approval is approved again. The skid
+// keeps its customer in a 'Customer' column: the customer of the last pass it was scanned into.
+const PASS_PREFIX = 'PASS-';
+const PASS_KIND = 'Pass';
+const PASS_RUNNING = 'Running', PASS_ENDED = 'Ended';
+const NEEDS_SIZE = 'NEEDS SIZE';   // a coating whose size the End Use didn't tell: $0 until the foreman sets it
+const PASS_FIX_MAX = 300;          // tickets changed in one fix (one Steel Tickets write + one log append)
+const PASS_LIVE = [STATUS.CURRENT, STATUS.WIP, STATUS.PENDING];
+function isPassId(v) { return String(v || '').trim().indexOf(PASS_PREFIX) === 0; }
+function isPassRow(j) { return String((j && j['Kind']) || '').trim() === PASS_KIND || isPassId(j && j['Job ID']); }
+function round2(n) { return Math.round(n * 100) / 100; }
+function lithoLineIn(v) {
+  const s = String(v || '').trim().toLowerCase();
+  const m = LITHO_LINES.filter((l) => l.toLowerCase() === s)[0];
+  if (!m) throw new Error('Pick the line: ' + LITHO_LINES.join(' or ') + '.');
+  return m;
+}
+function cleanCustomer(v) { return String(v == null ? '' : v).replace(/\s+/g, ' ').trim(); }
+function isGenericCustomer(v) {
+  const s = cleanCustomer(v).toUpperCase().replace(/[^A-Z]/g, '');
+  return s === 'GP' || s === 'GENERAL' || s === 'GENERALPURPOSE';
+}
+function sameCustomer(a, b) { return cleanCustomer(a).toLowerCase() === cleanCustomer(b).toLowerCase(); }
+// The customer typed or picked, spelled the way an earlier pass already spelled it.
+function customerIn(v, known) {
+  const c = cleanCustomer(v);
+  if (!c) throw new Error('Enter the customer this run is for.');
+  if (isGenericCustomer(c)) throw new Error('Pick the customer this run is for — not G/P.');
+  if (c.length > 60) throw new Error('That customer name is too long.');
+  return (known || []).filter((k) => sameCustomer(k, c))[0] || c;
+}
+function passNumberOf(id) { const n = parseInt(String(id || '').trim().slice(PASS_PREFIX.length), 10); return isNaN(n) ? 0 : n; }
+function newestPassFirst(a, b) { return passNumberOf(b['Job ID']) - passNumberOf(a['Job ID']); }
+function passRowsOf(jobRows) { return jobRows.filter((j) => j['Job ID'] && isPassRow(j)); }
+// Every customer a pass was run for, newest first (the line's quick picks).
+function passCustomers(passRows) {
+  const out = [], seen = {};
+  passRows.slice().sort(newestPassFirst).forEach((p) => {
+    const c = cleanCustomer(p['Description']), k = c.toLowerCase();
+    if (c && !seen[k] && !isGenericCustomer(c)) { seen[k] = 1; out.push(c); }
+  });
+  return out;
+}
+function passCoatingOf(p) {
+  let j = []; try { j = JSON.parse(p['Coatings JSON'] || '[]') || []; } catch (e) { j = []; }
+  const c = j[0] || {};
+  return { item: String(c.item || '').trim(), chemCode: String(c.chemCode || '').trim() };
+}
+function passOut(p) {
+  const c = passCoatingOf(p);
+  return { passId: String(p['Job ID'] || '').trim(), line: String(p['Line'] || '').trim(), customer: cleanCustomer(p['Description']),
+    item: c.item, chemCode: c.chemCode, createdAt: String(p['Created At'] || ''), date: toYMD(p['Created At']),
+    createdBy: p['Created By'] || '', status: String(p['Status'] || '').trim() || PASS_RUNNING };
+}
+function jobMap(rows) { const m = {}; rows.forEach((j) => { if (j['Job ID']) m[String(j['Job ID']).trim()] = j; }); return m; }
+function cellsFor(tab, map, row, fields) {
+  return Object.keys(fields).filter((k) => map[k]).map((k) => ({ range: "'" + tab + "'!" + colLetter(map[k]) + row, values: [[fields[k]]] }));
+}
+async function passJobsTab(sheets, cols) {
+  const jobs = await readTab(sheets, JOBS);
+  for (const col of cols) {
+    if (!jobs.map[col]) { const e = await ensureColumn(sheets, JOBS, jobs.headers, col); jobs.headers = e.headers; jobs.map = e.map; }
+  }
+  return jobs;
+}
+function findPass(jobRows, passId) {
+  const id = String(passId || '').trim();
+  const p = jobRows.filter((j) => String(j['Job ID'] || '').trim() === id && isPassRow(j))[0];
+  if (!p) throw new Error('Pass not found: ' + id);
+  return p;
+}
+
+// ---- Price: the ticket's size from its End Use, at the highest #OUT ----
+// A rate-table size group read as diameters x heights: '603X408,409,410,700,812', '401/404 X 700',
+// '211 Diameter' (any height), '603 ENDS'. null for the flat-rate group.
+function sizeSpec(name) {
+  const up = String(name || '').toUpperCase();
+  if (up === ADDON_SOURCE_GROUP.toUpperCase() || up.indexOf('SPECIALTY') !== -1) return null;
+  if (up.indexOf('END') !== -1) return { diameters: up.match(/\d+/g) || [], heights: [], ends: true };
+  if (up.indexOf('DIAMETER') !== -1) return { diameters: up.match(/\d+/g) || [], heights: [], ends: false };
+  const parts = up.split(/\s*X\s*/);
+  if (parts.length < 2) return null;
+  return { diameters: parts[0].match(/\d+/g) || [], heights: parts.slice(1).join('X').match(/\d+/g) || [], ends: false };
+}
+// The size group for an End Use ('603X700' -> '603X408,409,410,700,812', '404 ENDS' -> '401 & 404
+// ENDS', '211 OIL' -> '211 Diameter'). Diameter and height must both be on the group; '' when the
+// End Use doesn't say — never a guess (the foreman sets it in Review).
+function sizeGroupFor(endUse, groups) {
+  const up = String(endUse || '').toUpperCase();
+  const nums = up.match(/\d+/g) || [];
+  if (!nums.length) return '';
+  const ends = up.indexOf('END') !== -1, dia = nums[0], height = nums[1];
+  for (const g of groups) {
+    const s = sizeSpec(g);
+    if (!s || s.ends !== ends || s.diameters.indexOf(dia) === -1) continue;
+    if (s.ends || !s.heights.length) return g;
+    if (height && s.heights.indexOf(height) !== -1) return g;
+  }
+  return '';
+}
+function outCount(sub) { const m = /\d+/.exec(String(sub || '')); return m ? Number(m[0]) : -1; }
+function rateGroupList(rateRows) {
+  const g = [];
+  rateRows.forEach((r) => { const v = String(r['Group'] || '').trim(); if (v && g.indexOf(v) === -1) g.push(v); });
+  return g;
+}
+function rateRowOut(r, group, sub) {
+  return { group, sub: sub || '', item: String(r['Item'] || '').trim(), chemCode: String(r['Chem Code'] || '').trim(),
+    appCost: num(r['Application Cost']), lineCost: num(r['Line Cost']), totalCost: num(r['Total Cost']) };
+}
+// One coat of `item` on a ticket: its size group at the highest #OUT that has the item, else the
+// item's flat price (Specialty / Low Volume / Setup). null = no price yet.
+function passPrice(rateRows, endUse, item) {
+  const rows = rateRows.filter((r) => String(r['Item'] || '').trim() === item && String(r['Group'] || '').trim());
+  if (!rows.length) return null;
+  const size = sizeGroupFor(endUse, rateGroupList(rateRows));
+  const inSize = size ? rows.filter((r) => String(r['Group']).trim() === size).sort((a, b) => outCount(b['Sub-Variant']) - outCount(a['Sub-Variant'])) : [];
+  if (inSize.length) return rateRowOut(inSize[0], size, String(inSize[0]['Sub-Variant'] || '').trim());
+  const flat = rows.filter((r) => String(r['Group']).trim() === ADDON_SOURCE_GROUP)[0];
+  return flat ? rateRowOut(flat, ADDON_SOURCE_GROUP, '') : null;
+}
+// The price on a size the foreman picked (a flat-rate add-on keeps its flat price on any size).
+function priceOnSize(rateRows, group, sub, item) {
+  const norm = (v) => String(v == null ? '' : v).trim();
+  const r = rateRows.filter((x) => norm(x['Group']) === group && norm(x['Sub-Variant']) === sub && norm(x['Item']) === item)[0]
+    || (ADDON_ITEM_NAMES.indexOf(item) !== -1 ? rateRows.filter((x) => norm(x['Group']) === ADDON_SOURCE_GROUP && norm(x['Item']) === item)[0] : null);
+  return r ? rateRowOut(r, group, sub) : null;
+}
+function unpricedCoat(item, chemCode) { return { group: NEEDS_SIZE, sub: '', item, chemCode: chemCode || '', appCost: 0, lineCost: 0, totalCost: 0 }; }
+// A ticket's first scan notes the Tested BW it entered on its coating row. Taking that coating
+// off (Undo / Remove) takes the Tested BW off too: it was measured for a scan that didn't happen,
+// so the next scan asks again instead of keeping a number that may be another sheet's.
+const TBW_NOTE = /Tested BW ([0-9.]+) entered at this scan/;
+function testedBwNoteOf(hist, passNumber) {
+  const h = hist.filter((x) => num(x.passNumber) === num(passNumber) && TBW_NOTE.test(String(x.notes || '')))[0];
+  return h ? TBW_NOTE.exec(String(h.notes))[0] : '';
+}
+
+// ---- Who is in a pass ----
+// Each skid's log from one read of Transactions (Skid ID rows; older rows found by ticket).
+function txIndex(txRows) {
+  const bySkid = {}, byTicket = {};
+  txRows.forEach((r) => {
+    const sid = String(r['Skid ID'] || '').trim(), t = String(r['Ticket'] || '').trim();
+    const h = Object.assign(txOut(r), { row: r.__row || 0 });   // row: which of two scans in the same second came last
+    if (sid) (bySkid[sid] = bySkid[sid] || []).push(h);
+    else if (t) (byTicket[t] = byTicket[t] || []).push(h);
+  });
+  return { bySkid, byTicket };
+}
+// {passId: [{o, coat, coats}]}: every skid with a live coating from the pass (coats = all its live ones).
+function passMembership(masterRows, ix, onlyPassId) {
+  const by = {}, only = onlyPassId ? String(onlyPassId).trim() : '';
+  masterRows.forEach((o) => {
+    const h = ix.bySkid[String(o['Skid ID'] || '').trim()];
+    if (!h || !h.some((x) => isPassId(x.jobId) && (!only || String(x.jobId).trim() === only))) return;
+    const coats = activeCoatings(skidHist(ix, o));
+    coats.forEach((c) => {
+      const id = String(c.jobId || '').trim();
+      if (!isPassId(id) || (only && id !== only)) return;
+      (by[id] = by[id] || []).push({ o, coat: c, coats });
+    });
+  });
+  return by;
+}
+function membersOf(masterRows, ix, passId) { return passMembership(masterRows, ix, passId)[String(passId).trim()] || []; }
+// Where a ticket's coatings leave it: none -> Current; one from a pass not approved yet -> Pending; else WIP.
+function coatStatus(coats) {
+  if (!coats.length) return STATUS.CURRENT;
+  return coats.some((c) => isPassId(c.jobId) && !c.approved) ? STATUS.PENDING : STATUS.WIP;
+}
+// Who a ticket is for: its Customer, else the pass / job of its last coating.
+function customerFromCoats(coats, jobsById) {
+  const last = coats[coats.length - 1];
+  if (!last) return '';
+  const j = jobsById[String(last.jobId || '').trim()];
+  return cleanCustomer((j && j['Description']) || last.jobName || '');
+}
+function customerOfSkid(o, coats, jobsById) { return cleanCustomer(o['Customer']) || customerFromCoats(coats, jobsById); }
+function passTicketOut(m, jobsById) {
+  const o = m.o, c = m.coat, v = (k) => (o[k] != null ? o[k] : '');
+  return { skidId: String(o['Skid ID'] || '').trim(), ticket: String(o['Ticket'] || ''), endUse: v('End Use'), bw: v('BW'), testedBw: v('Tested BW'),
+    width: v('Width'), length: v('Length'), qty: v('QTY/LOAD'), status: o['Status'] || '', customer: customerOfSkid(o, m.coats, jobsById),
+    litho: num(o['Litho']), passNumber: c.passNumber, item: c.item, chemCode: c.chemCode || '', group: c.group || '', sub: c.sub || '',
+    cost: c.cost, unpriced: c.group === NEEDS_SIZE, approved: !!c.approved, at: c.at || '', by: c.by || '' };
+}
+async function passWithTickets(sheets, p, jobRows) {
+  const id = String(p['Job ID']).trim();
+  const master = await readObjects(sheets, MASTER);
+  const ix = txIndex((await readObjects(sheets, TRANSACTIONS)).rows);
+  const jobsById = jobMap(jobRows);
+  const tickets = membersOf(master.rows, ix, id)
+    .sort((a, b) => (a.coat.at < b.coat.at ? 1 : a.coat.at > b.coat.at ? -1 : b.coat.row - a.coat.row))   // newest scan first
+    .map((m) => passTicketOut(m, jobsById));
+  return Object.assign(passOut(p), { tickets });
+}
+
+// ---- Reads ----
+// The line's running pass with its tickets (newest first), and every customer a pass was run for.
+async function getLithoLine(sheets, line) {
+  line = lithoLineIn(line);
+  const jobs = await readObjects(sheets, JOBS);
+  const passRows = passRowsOf(jobs.rows);
+  const running = passRows.filter((p) => String(p['Line'] || '').trim() === line && String(p['Status'] || '').trim() === PASS_RUNNING).sort(newestPassFirst)[0];
+  return { line, pass: running ? await passWithTickets(sheets, running, jobs.rows) : null, customers: passCustomers(passRows) };
+}
+async function getLithoPassDetail(sheets, passId) {
+  const jobs = await readObjects(sheets, JOBS);
+  const p = findPass(jobs.rows, passId);
+  return { pass: await passWithTickets(sheets, p, jobs.rows), customers: passCustomers(passRowsOf(jobs.rows)) };
+}
+// The foreman's list: every pass with a ticket not approved yet (newest first), and the jobs from
+// before passes that are still waiting.
+async function getLithoReview(sheets) {
+  const jobs = await readObjects(sheets, JOBS);
+  const master = await readObjects(sheets, MASTER);
+  const ix = txIndex((await readObjects(sheets, TRANSACTIONS)).rows);
+  const by = passMembership(master.rows, ix);
+  const passes = [];
+  passRowsOf(jobs.rows).sort(newestPassFirst).forEach((p) => {
+    const ms = by[String(p['Job ID']).trim()] || [];
+    const waiting = ms.filter((m) => !m.coat.approved).length;
+    if (!waiting) return;
+    const ats = ms.map((m) => m.coat.at).filter(Boolean).sort();
+    passes.push(Object.assign(passOut(p), { count: ms.length, waiting, unpriced: ms.filter((m) => m.coat.group === NEEDS_SIZE).length,
+      cost: round2(ms.reduce((n, m) => n + m.coat.cost, 0)), firstScan: ats[0] || '', lastScan: ats[ats.length - 1] || '' }));
+  });
+  const oldJobs = jobs.rows.filter((j) => j['Job ID'] && !isPassRow(j) && String(j['Status'] || '').trim() !== 'Approved')
+    .map((j) => ({ jobId: j['Job ID'], description: j['Description'] || '', coatings: j['Coatings'] || '', ticketCount: num(j['Ticket Count']),
+      createdAt: toYMD(j['Created At']), createdBy: j['Created By'] || '' }))
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  return { passes, oldJobs };
+}
+
+// ---- The line ----
+// Start a pass on the line: its coating ({item, chemCode} from the rate table) and the customer.
+// The line's last pass ends. Retry-safe: the row carries the opId, so a retry hands back the pass.
+async function createLithoPass(sheets, line, coating, customer, operator, opId) {
+  line = lithoLineIn(line);
+  operator = String(operator || '').trim();
+  if (!operator) throw new Error('Pick your name first.');
+  const item = String((coating && coating.item) || '').trim();
+  if (!item) throw new Error('Pick the coating.');
+  const rates = (await readObjects(sheets, RATE)).rows;
+  const rateRow = rates.filter((r) => String(r['Item'] || '').trim() === item && String(r['Group'] || '').trim())[0];
+  if (!rateRow) throw new Error('There is no coating called ' + item + ' in the Litho Rate Table.');
+  const chemCode = String((coating && coating.chemCode) || '').trim() || String(rateRow['Chem Code'] || '').trim();
+  const jobs = await passJobsTab(sheets, ['Kind', 'Line', 'Op ID']);
+  const passRows = passRowsOf(jobs.rows);
+  if (opId && passRows.some((p) => String(p['Op ID'] || '').trim() === String(opId).trim())) return getLithoLine(sheets, line);
+  customer = customerIn(customer, passCustomers(passRows));
+  const ending = [];
+  passRows.forEach((p) => {
+    if (String(p['Line'] || '').trim() === line && String(p['Status'] || '').trim() === PASS_RUNNING) ending.push(...cellsFor(JOBS, jobs.map, p.__row, { 'Status': PASS_ENDED }));
+  });
+  if (ending.length) await sheets.batchUpdate(ending);
+  const passId = fmtId(PASS_PREFIX, maxIdNumber(jobs.rows, 'Job ID', PASS_PREFIX) + 1);
+  await appendRowObj(sheets, JOBS, jobs.headers, {
+    'Job ID': passId, 'Kind': PASS_KIND, 'Line': line, 'Created At': nowStamp(), 'Created By': operator, 'Description': customer,
+    'Coatings': item + (chemCode ? ' (' + chemCode + ')' : ''), 'Coatings JSON': JSON.stringify([{ item, chemCode }]),
+    'Ticket Count': 0, 'Status': PASS_RUNNING, 'Notes': '', 'Op ID': opId || '',
+  });
+  return getLithoLine(sheets, line);
+}
+
+// A ticket scanned into a pass: coated now, Pending, priced from its End Use. Asks instead of
+// saving when the line must answer first: {ask:'testedBw'} (never measured: send opts.testedBw) or
+// {ask:'customer', current} (it was for someone else: send opts.customerOk). {already:true} if it
+// is in the pass. Retry-safe like applyCoating: the skid's change stamps Last Op ID, and the
+// coating row carrying the opId is written last.
+async function lithoPassScan(sheets, passId, skidId, opts, operator, opId) {
+  opts = opts || {};
+  passId = String(passId || '').trim(); skidId = String(skidId || '').trim();
+  operator = String(operator || '').trim();
+  if (!operator) throw new Error('Pick your name first.');
+  const jobs = await readTab(sheets, JOBS);
+  const p = findPass(jobs.rows, passId);
+  const pc = passCoatingOf(p), customer = cleanCustomer(p['Description']);
+  const master = await withLastOpCol(sheets, await readTab(sheets, MASTER));
+  const o = master.rows.filter((r) => String(r['Skid ID']).trim() === skidId)[0];
+  if (!o) throw new Error('Skid not found: ' + skidId);
+  const ticket = String(o['Ticket'] || '').trim() || skidId;
+  const ix = txIndex((await readObjects(sheets, TRANSACTIONS)).rows);
+  const hist = skidHist(ix, o), coats = activeCoatings(hist), jobsById = jobMap(jobs.rows);
+  const inPass = coats.filter((c) => String(c.jobId).trim() === passId)[0];
+  if (await opAlreadyDone(sheets, opId)) return Object.assign({ duplicate: true }, inPass ? passTicketOut({ o, coat: inPass, coats }, jobsById) : { skidId, ticket });
+  const resumed = stampedBy(o, opId);
+  if (inPass && !resumed) return { already: true, skidId, ticket, passId };
+  if (!resumed) {
+    if (String(p['Status'] || '').trim() === PASS_ENDED) throw new Error('This pass has ended. Go back to the line and scan into the pass running now.');
+    const st = String(o['Status'] || '').trim() || STATUS.CURRENT;
+    if (st === STATUS.PENDING && !isPassId(o['Job ID'])) throw new Error('Ticket ' + ticket + ' is waiting on old job ' + (o['Job ID'] || '') + '. The foreman approves or removes it in Foreman Review first.');
+    if (PASS_LIVE.indexOf(st) === -1) throw new Error('Ticket ' + ticket + ' is ' + st + ' — it can\'t be coated.');
+  }
+  // Tested BW: measured once per ticket, the first time it's scanned. Never asked again.
+  const hadTested = String(o['Tested BW'] == null ? '' : o['Tested BW']).trim() !== '';
+  const tRaw = String(opts.testedBw == null ? '' : opts.testedBw).replace(/[,\s]/g, '');
+  const tested = tRaw === '' ? null : Number(tRaw);
+  if (tested !== null && !(isFinite(tested) && tested > 0)) throw new Error('Tested BW must be a number, e.g. 75.2');
+  if (!resumed && !hadTested && tested === null) return { ask: 'testedBw', skidId, ticket, bw: o['BW'] != null ? o['BW'] : '' };
+  // A ticket already for another customer only changes when the line says so.
+  const was = customerOfSkid(o, coats, jobsById);
+  if (!resumed && was && !sameCustomer(was, customer) && !isGenericCustomer(was) && !opts.customerOk) return { ask: 'customer', skidId, ticket, current: was, customer };
+  const price = passPrice((await readObjects(sheets, RATE)).rows, o['End Use'], pc.item);
+  const n = price || unpricedCoat(pc.item, pc.chemCode);
+  const chem = pc.chemCode || n.chemCode || '';
+  const after = resumed ? num(o['Litho']) : round2(num(o['Litho']) + n.totalCost);
+  const ts = nowStamp();
+  const coat = { passNumber: maxPassOf(hist) + 1, group: n.group, sub: n.sub, item: pc.item, chemCode: chem, cost: n.totalCost,
+    jobId: passId, jobName: customer, approved: false, at: ts, by: operator };
+  if (!resumed) {
+    let headers = master.headers;
+    for (const col of ['Customer', 'Tested BW']) if (headers.indexOf(col) === -1) headers = (await ensureColumn(sheets, MASTER, headers, col)).headers;
+    const f = { 'Status': STATUS.PENDING, 'Job ID': passId, 'Litho': after, 'Row': '', 'Customer': customer,
+      'Last Updated At': ts, 'Last Updated By': operator, 'Last Op ID': opId || '' };
+    if (!coats.length) { f['First Coated At'] = ts; f['First Coated By'] = operator; }
+    if (!hadTested) f['Tested BW'] = tested;
+    const count = membersOf(master.rows, ix, passId).length + 1;
+    await sheets.batchUpdate(cellsFor(MASTER, mapOf(headers), o.__row, f).concat(cellsFor(JOBS, jobs.map, p.__row, { 'Ticket Count': count })));
+  }
+  const notes = [];
+  if (!price) notes.push('No price yet: the size isn\'t clear from End Use "' + String(o['End Use'] || '') + '"');
+  const curTested = String(o['Tested BW'] == null ? '' : o['Tested BW']).trim();
+  if (tested !== null && (resumed ? String(tested) === curTested : !hadTested)) notes.push('Tested BW ' + tested + ' entered at this scan');
+  await logCoatingTx(sheets, { skidId, ticket, passNumber: coat.passNumber, operator, group: n.group, sub: n.sub, item: pc.item,
+    match: { chemCode: chem, appCost: n.appCost, lineCost: n.lineCost, totalCost: n.totalCost }, runningTotal: after,
+    notes: notes.join('. '), jobName: customer, jobId: passId }, opId);
+  const o2 = Object.assign({}, o, { 'Status': STATUS.PENDING, 'Litho': after, 'Customer': customer, 'Tested BW': hadTested ? o['Tested BW'] : tested });
+  const out = passTicketOut({ o: o2, coat, coats: coats.concat([coat]) }, jobsById);
+  if (hadTested && tested !== null && String(tested) !== String(o['Tested BW']).trim()) out.testedBwKept = true;   // measured before: that one stays
+  return out;
+}
+
+// Undo a scan (the line) or take a ticket out (Foreman Review): its coating from this pass is
+// voided. With no coating left it goes back to Current; else Pending / WIP by its other passes.
+// The skid's change (with Last Op ID) is written first, the void row carrying the opId last.
+async function removeFromLithoPass(sheets, passId, skidId, operator, opId) {
+  passId = String(passId || '').trim(); skidId = String(skidId || '').trim();
+  operator = String(operator || '').trim() || 'Litho';
+  const jobs = await readTab(sheets, JOBS);
+  const p = findPass(jobs.rows, passId);
+  if (await opAlreadyDone(sheets, opId)) return { duplicate: true, skidId, passId };
+  const master = await withLastOpCol(sheets, await readTab(sheets, MASTER));
+  const o = master.rows.filter((r) => String(r['Skid ID']).trim() === skidId)[0];
+  if (!o) throw new Error('Skid not found: ' + skidId);
+  const ticket = String(o['Ticket'] || '').trim() || skidId;
+  const ix = txIndex((await readObjects(sheets, TRANSACTIONS)).rows);
+  const hist = skidHist(ix, o), coats = activeCoatings(hist);
+  const targets = coats.filter((c) => String(c.jobId).trim() === passId);
+  if (!targets.length) throw new Error('Ticket ' + ticket + ' is not in this pass (it may have been taken out already).');
+  const resumed = stampedBy(o, opId);
+  const st = String(o['Status'] || '').trim() || STATUS.CURRENT;
+  if (!resumed && PASS_LIVE.indexOf(st) === -1) throw new Error('Ticket ' + ticket + ' is ' + st + ' now — change it in the Database.');
+  const rest = coats.filter((c) => targets.indexOf(c) === -1);
+  const cost = round2(targets.reduce((s, c) => s + c.cost, 0));
+  const after = resumed ? num(o['Litho']) : round2(num(o['Litho']) - cost);
+  const ts = nowStamp();
+  let status = st;
+  if (!resumed) {
+    const f = { 'Last Updated At': ts, 'Last Updated By': operator, 'Last Op ID': opId || '' };
+    if (rest.length) Object.assign(f, { 'Status': coatStatus(rest), 'Job ID': rest[rest.length - 1].jobId || '', 'Litho': after, 'Customer': customerFromCoats(rest, jobMap(jobs.rows)) });
+    else if (after > 0.004) Object.assign(f, { 'Status': STATUS.WIP, 'Job ID': '', 'Litho': after, 'Customer': '' });   // litho from before the app logged coatings
+    else Object.assign(f, { 'Status': STATUS.CURRENT, 'Job ID': '', 'Litho': '', 'First Coated At': '', 'First Coated By': '', 'Approved At': '', 'Approved By': '', 'Customer': '' });
+    const curTested = String(o['Tested BW'] == null ? '' : o['Tested BW']).trim();
+    if (curTested && targets.some((c) => { const m = TBW_NOTE.exec(testedBwNoteOf(hist, c.passNumber)); return m && m[1] === curTested; })) f['Tested BW'] = '';
+    status = f['Status'];
+    const count = Math.max(0, membersOf(master.rows, ix, passId).length - 1);
+    await sheets.batchUpdate(cellsFor(MASTER, master.map, o.__row, f).concat(cellsFor(JOBS, jobs.map, p.__row, { 'Ticket Count': count })));
+  }
+  let pass = maxPassOf(hist), running = round2(after + cost);
+  const rows = targets.map((c, i) => {
+    running = round2(running - c.cost); pass++;
+    return voidRowObj(o, c, pass, running, operator, passId, ts, (i === targets.length - 1 ? opId : subOp(opId, 'v' + c.passNumber)) || autoOpId());
+  });
+  await appendTxRows(sheets, rows, await opIdSet(sheets));
+  return { removed: true, skidId, ticket, passId, status, litho: after };
+}
+
+// ---- The foreman ----
+// Approve every ticket in the pass (its coating from this pass). A ticket moves to WIP once none
+// of its passes is waiting. ONE log append (a 'PASS APPROVED' row per ticket, each with its own op
+// id), then ONE write of the statuses — worked out again from the log every time, so a retry
+// just finishes what's left.
+async function approveLithoPass(sheets, passId, operator, opId) {
+  operator = String(operator || '').trim() || 'Foreman';
+  const op = opId || autoOpId();
+  const jobs = await passJobsTab(sheets, ['Approved At', 'Approved By']);
+  const p = findPass(jobs.rows, passId);
+  passId = String(p['Job ID']).trim();
+  const master = await withLastOpCol(sheets, await readTab(sheets, MASTER));
+  const ix = txIndex((await readObjects(sheets, TRANSACTIONS)).rows);
+  const ops = await opIdSet(sheets);
+  const members = membersOf(master.rows, ix, passId);
+  const customer = cleanCustomer(p['Description']), ts = nowStamp();
+  const rows = [];
+  members.forEach((m) => {
+    if (m.coat.approved) return;
+    const sid = String(m.o['Skid ID']).trim(), rowOp = subOp(op, sid + '#a' + m.coat.passNumber);
+    if (ops.has(rowOp)) return;
+    rows.push({ 'Timestamp': ts, 'Ticket': m.o['Ticket'], 'Pass Number': 0, 'Operator': operator, 'Group': '', 'Sub-Variant': '',
+      'Item': 'PASS APPROVED', 'Chem Code': '', 'Application Cost': 0, 'Line Cost': 0, 'Pass Total Cost': 0, 'Running Total After Pass': num(m.o['Litho']),
+      'Notes': 'APPROVED#' + m.coat.passNumber + ': ' + m.coat.item + ' for ' + customer + ' (' + passId + ')', 'Job Name': customer, 'Job ID': passId,
+      'Skid ID': sid, 'Op ID': rowOp });
+  });
+  await appendTxRows(sheets, rows, ops);
+  const data = [], seen = {};
+  let wip = 0, waitingElsewhere = 0;
+  members.forEach((m) => {
+    const sid = String(m.o['Skid ID']).trim();
+    if (seen[sid]) return;
+    seen[sid] = 1;
+    const want = coatStatus(m.coats.map((c) => (String(c.jobId).trim() === passId ? Object.assign({}, c, { approved: true }) : c)));
+    const cur = String(m.o['Status'] || '').trim();
+    if (want === STATUS.WIP) wip++; else waitingElsewhere++;
+    if ((cur !== STATUS.PENDING && cur !== STATUS.WIP) || want === cur) return;   // used / cut since, or already right
+    const f = { 'Status': want, 'Last Updated At': ts, 'Last Updated By': operator };
+    if (want === STATUS.WIP) { f['Approved At'] = ts; f['Approved By'] = operator; }
+    data.push(...cellsFor(MASTER, master.map, m.o.__row, f));
+  });
+  if (members.length) data.push(...cellsFor(JOBS, jobs.map, p.__row, { 'Approved At': ts, 'Approved By': operator }));
+  if (data.length) await sheets.batchUpdate(data);
+  return { passId, tickets: Object.keys(seen).length, wip, waitingElsewhere };
+}
+
+// The cells and log rows that change each planned ticket's coating from the pass to its new one:
+// a VOID of the old (by whoever fixed it, now) and the new coating, which keeps the scan's time
+// and operator — it was still coated then, by them. The ticket waits for approval again.
+// Retry-safe like moveToWip: each skid's write stamps "<op>#<skid>", each log row its own op id.
+function recoatPlan(plan, masterMap, ix, ops, passId, customer, operator, op, ts, why) {
+  const data = [], rows = [];
+  plan.forEach((x) => {
+    const o = x.m.o, c = x.m.coat, n = x.n, sid = String(o['Skid ID']).trim(), step = subOp(op, sid);
+    const resumed = stampedBy(o, step);
+    const before = resumed ? round2(num(o['Litho']) - n.totalCost + c.cost) : num(o['Litho']);
+    const afterVoid = round2(before - c.cost), after = round2(afterVoid + n.totalCost);
+    if (!resumed) data.push(...cellsFor(MASTER, masterMap, o.__row, { 'Litho': after, 'Status': STATUS.PENDING, 'Last Updated At': ts, 'Last Updated By': operator, 'Last Op ID': step }));
+    let pass = maxPassOf(skidHist(ix, o));
+    const vOp = subOp(step, 'v' + c.passNumber), cOp = subOp(step, 'c' + c.passNumber);
+    const was = c.item + (c.group && c.group !== NEEDS_SIZE ? ' on ' + c.group + (c.sub ? ' ' + c.sub : '') : '') + ' (' + num(c.cost).toFixed(2) + ')';
+    if (!ops.has(vOp)) rows.push(Object.assign(voidRowObj(o, c, ++pass, afterVoid, operator, passId, ts, vOp),
+      { 'Item': 'COATING CHANGED (VOID)', 'Notes': 'VOID#' + c.passNumber + ': ' + why + ' — was ' + was, 'Job Name': customer }));
+    const bwNote = testedBwNoteOf(skidHist(ix, o), c.passNumber);
+    if (!ops.has(cOp)) rows.push({ 'Timestamp': c.at || ts, 'Ticket': o['Ticket'], 'Pass Number': ++pass, 'Operator': c.by || operator,
+      'Group': n.group, 'Sub-Variant': n.sub || '', 'Item': n.item, 'Chem Code': n.chemCode || '', 'Application Cost': n.appCost, 'Line Cost': n.lineCost,
+      'Pass Total Cost': n.totalCost, 'Running Total After Pass': after, 'Notes': why + ' by ' + operator + ' on ' + ts.slice(0, 10) + ' (was ' + was + ')' + (bwNote ? '. ' + bwNote : ''),
+      'Job Name': customer, 'Job ID': passId, 'Skid ID': sid, 'Op ID': cOp });
+  });
+  return { data, rows };
+}
+
+// Fix the whole pass: fields {customer?, item?, chemCode?}. A new customer goes on the pass and on
+// the tickets whose last pass this is; a new coating re-prices every ticket's coat from the pass
+// (same size if it had one). ONE Steel Tickets write (with the pass row) and ONE log append.
+async function fixLithoPass(sheets, passId, fields, operator, opId) {
+  fields = fields || {};
+  operator = String(operator || '').trim() || 'Foreman';
+  const op = opId || autoOpId();
+  const jobs = await readTab(sheets, JOBS);
+  const p = findPass(jobs.rows, passId);
+  passId = String(p['Job ID']).trim();
+  const pc = passCoatingOf(p);
+  const newCustomer = fields.customer != null ? customerIn(fields.customer, passCustomers(passRowsOf(jobs.rows))) : null;
+  const rates = (await readObjects(sheets, RATE)).rows;
+  const newItem = fields.item != null ? String(fields.item || '').trim() : null;
+  let newChem = pc.chemCode;
+  if (newItem !== null) {
+    if (!newItem) throw new Error('Pick the coating.');
+    const rr = rates.filter((r) => String(r['Item'] || '').trim() === newItem && String(r['Group'] || '').trim())[0];
+    if (!rr) throw new Error('There is no coating called ' + newItem + ' in the Litho Rate Table.');
+    newChem = String(fields.chemCode == null ? '' : fields.chemCode).trim() || String(rr['Chem Code'] || '').trim();
+  }
+  let master = await withLastOpCol(sheets, await readTab(sheets, MASTER));
+  if (newCustomer !== null && !master.map['Customer']) { const e = await ensureColumn(sheets, MASTER, master.headers, 'Customer'); master.headers = e.headers; master.map = e.map; }
+  const ix = txIndex((await readObjects(sheets, TRANSACTIONS)).rows);
+  const members = membersOf(master.rows, ix, passId);
+  if (members.length > PASS_FIX_MAX) throw new Error('This pass has ' + members.length + ' tickets — fix at most ' + PASS_FIX_MAX + ' at a time.');
+  const customer = newCustomer !== null ? newCustomer : cleanCustomer(p['Description']);
+  const ts = nowStamp(), pf = {}, skipped = [];
+  let data = [], rows = [];
+  if (newCustomer !== null) {
+    if (!sameCustomer(newCustomer, p['Description']) || newCustomer !== cleanCustomer(p['Description'])) pf['Description'] = newCustomer;
+    members.forEach((m) => {
+      if (String(m.o['Job ID'] || '').trim() === passId && cleanCustomer(m.o['Customer']) !== newCustomer) data.push(...cellsFor(MASTER, master.map, m.o.__row, { 'Customer': newCustomer }));
+    });
+  }
+  if (newItem !== null) {
+    if (newItem !== pc.item || newChem !== pc.chemCode) Object.assign(pf, { 'Coatings': newItem + (newChem ? ' (' + newChem + ')' : ''), 'Coatings JSON': JSON.stringify([{ item: newItem, chemCode: newChem }]) });
+    const plan = [];
+    members.forEach((m) => {
+      if (m.coat.item === newItem) return;   // already this coating (or changed by an earlier try)
+      const st = String(m.o['Status'] || '').trim();
+      if (PASS_LIVE.indexOf(st) === -1) { skipped.push(String(m.o['Ticket'] || m.o['Skid ID']) + ' (' + st + ')'); return; }
+      const g = m.coat.group && m.coat.group !== NEEDS_SIZE && m.coat.group !== ADDON_SOURCE_GROUP ? m.coat.group : '';
+      const n = (g && priceOnSize(rates, g, String(m.coat.sub || '').trim(), newItem)) || passPrice(rates, m.o['End Use'], newItem) || unpricedCoat(newItem, newChem);
+      n.item = newItem; n.chemCode = newChem || n.chemCode;
+      plan.push({ m, n });
+    });
+    const r = recoatPlan(plan, master.map, ix, await opIdSet(sheets), passId, customer, operator, op, ts, 'Coating changed to ' + newItem);
+    data = data.concat(r.data); rows = r.rows;
+  }
+  if (Object.keys(pf).length) data = data.concat(cellsFor(JOBS, jobs.map, p.__row, pf));
+  if (data.length) await sheets.batchUpdate(data);
+  if (rows.length) await appendTxRows(sheets, rows, await opIdSet(sheets));
+  return Object.assign(await getLithoPassDetail(sheets, passId), { skipped });
+}
+
+// Fix one ticket in the pass: fields {group?, sub?} (its size / #OUT: priced again), {customer?},
+// {testedBw?}. Same writes as fixLithoPass, for one skid.
+async function fixLithoPassTicket(sheets, passId, skidId, fields, operator, opId) {
+  fields = fields || {};
+  operator = String(operator || '').trim() || 'Foreman';
+  skidId = String(skidId || '').trim();
+  const op = opId || autoOpId();
+  const jobs = await readTab(sheets, JOBS);
+  const p = findPass(jobs.rows, passId);
+  passId = String(p['Job ID']).trim();
+  let master = await withLastOpCol(sheets, await readTab(sheets, MASTER));
+  const ix = txIndex((await readObjects(sheets, TRANSACTIONS)).rows);
+  const m = membersOf(master.rows, ix, passId).filter((x) => String(x.o['Skid ID']).trim() === skidId)[0];
+  if (!m) throw new Error('That ticket is not in this pass any more.');
+  const st = String(m.o['Status'] || '').trim();
+  if (PASS_LIVE.indexOf(st) === -1) throw new Error('Ticket ' + (m.o['Ticket'] || skidId) + ' is ' + st + ' now — change it in the Database.');
+  const ts = nowStamp(), f = {};
+  if (fields.customer != null) {
+    const c = customerIn(fields.customer, passCustomers(passRowsOf(jobs.rows)));
+    if (c !== cleanCustomer(m.o['Customer'])) f['Customer'] = c;
+  }
+  if (fields.testedBw != null && String(fields.testedBw).trim() !== '') {
+    const t = Number(String(fields.testedBw).replace(/[,\s]/g, ''));
+    if (!(isFinite(t) && t > 0)) throw new Error('Tested BW must be a number, e.g. 75.2');
+    if (String(t) !== String(m.o['Tested BW'] == null ? '' : m.o['Tested BW']).trim()) f['Tested BW'] = t;
+  }
+  for (const col of Object.keys(f)) if (!master.map[col]) { const e = await ensureColumn(sheets, MASTER, master.headers, col); master.headers = e.headers; master.map = e.map; }
+  let data = Object.keys(f).length ? cellsFor(MASTER, master.map, m.o.__row, Object.assign(f, { 'Last Updated At': ts, 'Last Updated By': operator })) : [];
+  let rows = [];
+  if (fields.group != null) {
+    const g = String(fields.group || '').trim(), s = String(fields.sub == null ? '' : fields.sub).trim();
+    if (g !== m.coat.group || s !== String(m.coat.sub || '').trim()) {
+      const n = priceOnSize((await readObjects(sheets, RATE)).rows, g, s, m.coat.item);
+      if (!n) throw new Error('No price for ' + m.coat.item + ' on ' + (g || '(no size)') + (s ? ' ' + s : '') + '.');
+      n.chemCode = m.coat.chemCode || n.chemCode;
+      const r = recoatPlan([{ m, n }], master.map, ix, await opIdSet(sheets), passId, cleanCustomer(p['Description']), operator, op, ts, 'Size changed to ' + g + (s ? ' ' + s : ''));
+      data = data.concat(r.data); rows = r.rows;
+    }
+  }
+  if (data.length) await sheets.batchUpdate(data);
+  if (rows.length) await appendTxRows(sheets, rows, await opIdSet(sheets));
+  return getLithoPassDetail(sheets, passId);
 }
 
 // ---- Batch coating removal (Move To WIP and the Database Master sheet) ----
@@ -2184,7 +2802,7 @@ async function getSkidHistory(sheets, skidId) {
   const live = {};
   activeCoatings(hist).forEach((c) => { live[String(c.passNumber)] = true; });
   const events = hist.map((h) => {
-    const coat = String(h.group || '').trim() !== '' && num(h.passTotal) > 0;
+    const coat = isCoatRow(h);
     const item = String(h.item || '');
     return {
       when: String(h.timestamp || ''), date: toYMD(h.timestamp), kind: coat ? 'coat' : (/VOID/.test(item) ? 'void' : 'event'),
@@ -2297,7 +2915,7 @@ async function masterEdit(sheets, changes, operator, opId) {
     const rcv = wantRcv ? String(ch.receiver).trim().toUpperCase() : '';
     const touchesStock = !!to || (ch.removePasses || []).length > 0;
     if (to && MASTER_STATUSES.indexOf(to) === -1) { skipped.push({ skidId, ticket: o['Ticket'], reason: 'can only move to Current, WIP or Used' }); continue; }
-    if (!resumed && touchesStock && MASTER_STATUSES.indexOf(cur) === -1) { skipped.push({ skidId, ticket: o['Ticket'], reason: cur === STATUS.PENDING ? 'Pending on job ' + (o['Job ID'] || '') + ' — change it in Review Jobs' : cur }); continue; }
+    if (!resumed && touchesStock && MASTER_STATUSES.indexOf(cur) === -1) { skipped.push({ skidId, ticket: o['Ticket'], reason: cur === STATUS.PENDING ? (isPassId(o['Job ID']) ? 'waiting for Foreman Review' : 'Pending on job ' + (o['Job ID'] || '') + ' — approve or remove it in Foreman Review') : cur }); continue; }
     if (rcv && !ctx.receivers[rcv]) { skipped.push({ skidId, ticket: o['Ticket'], reason: 'no receiver ' + rcv }); continue; }
     const hist = skidHist(ctx, o);
     const v = voidPlan(o, hist, ch.removePasses, op, ops);
@@ -4086,7 +4704,7 @@ async function moveToWip(sheets, description, operator, coatings, skidIds, opId,
     const step = subOp(op, skidId);
     const st = o['Status'] || STATUS.CURRENT;
     if (stampedBy(o, step)) { plan.push({ o, step, resumed: true }); return; }   // an earlier attempt changed it
-    if (st === STATUS.PENDING) { skipped.push({ skidId, ticket: o['Ticket'], reason: 'Pending on job ' + (o['Job ID'] || '') }); return; }
+    if (st === STATUS.PENDING) { skipped.push({ skidId, ticket: o['Ticket'], reason: isPassId(o['Job ID']) ? 'waiting for Foreman Review' : 'Pending on job ' + (o['Job ID'] || '') }); return; }
     if (st !== STATUS.CURRENT && st !== STATUS.WIP) { skipped.push({ skidId, ticket: o['Ticket'], reason: st }); return; }
     plan.push({ o, step, resumed: false, wasWip: st === STATUS.WIP });
   });
@@ -4171,6 +4789,7 @@ async function deleteJob(sheets, jobId, operator, opId) {
   const jobs = await readTab(sheets, JOBS);
   const job = jobs.rows.filter((o) => String(o['Job ID']).trim() === String(jobId).trim())[0];
   if (!job) return { ok: true, jobId, alreadyGone: true };
+  if (isPassRow(job)) throw new Error(jobId + ' is a litho pass — change it in Foreman Review.');
   if (String(job['Status']).trim() === 'Approved') {
     throw new Error('Job ' + jobId + ' is approved — its tickets are already in WIP and cannot be deleted here.');
   }
@@ -6027,7 +6646,8 @@ function traceOf(o, ctx) {
   const coats = activeCoatings(hist);
   const jobId = String(o['Job ID'] || '').trim() || (coats.length ? coats[coats.length - 1].jobId : '');
   const job = ctx.jobs[jobId] || {};
-  const customer = job['Description'] || (coats.length ? coats[coats.length - 1].jobName : '') || '';
+  // The skid's own Customer (set by the litho line's passes), else its job's description.
+  const customer = String(o['Customer'] || '').trim() || job['Description'] || (coats.length ? coats[coats.length - 1].jobName : '') || '';
   return {
     mill: o['Mill'] || '', supplier: o['Supplier'] || '', endUse: o['End Use'] || '', bw: o['BW'] != null ? o['BW'] : '',
     testedBw: o['Tested BW'] != null ? o['Tested BW'] : '', type: o['TC'] || '', temper: o['TM'] || '',

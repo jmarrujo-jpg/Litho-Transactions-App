@@ -238,7 +238,7 @@
     <div class="dept" id="deptLabel"></div>
     <div class="header-right">
       <button id="backBtn" style="display:none">&larr; Back</button>
-      <span class="version" id="appVersion">v1.118.1</span>
+      <span class="version" id="appVersion">v1.119.0</span>
     </div>
   </header>
   <div class="tabbar" id="tabbar">
@@ -1923,40 +1923,10 @@
     return steel['First Coated By'] || steel['Last Updated By'] || '';
   }
 
-  // Foreman picker: a dropdown of known foremen plus "Other", which reveals a free-text box.
-  var FOREMEN = ['Joel', 'Alex'];
-  var FOREMAN_OTHER = '__OTHER__';
-  function foremanFieldHtml(prefix, label) {
-    var opts = FOREMEN.map(function (n) { return '<option value="' + esc(n) + '">' + esc(n) + '</option>'; }).join('');
-    return '<div class="field"><label>' + esc(label || 'Foreman name') + '</label>' +
-      '<select id="' + prefix + 'Sel"><option value="">--</option>' + opts +
-        '<option value="' + FOREMAN_OTHER + '">Other</option></select>' +
-      '<input id="' + prefix + 'Other" placeholder="Enter name" autocomplete="off" style="display:none;margin-top:8px"></div>';
-  }
-  function wireForemanField(prefix) {
-    var sel = document.getElementById(prefix + 'Sel');
-    var other = document.getElementById(prefix + 'Other');
-    if (!sel || !other) return;
-    sel.onchange = function () {
-      var isOther = sel.value === FOREMAN_OTHER;
-      other.style.display = isOther ? 'block' : 'none';
-      if (isOther) other.focus(); else other.value = '';
-    };
-  }
-  function foremanValue(prefix) {
-    var sel = document.getElementById(prefix + 'Sel');
-    if (!sel) return '';
-    if (sel.value === FOREMAN_OTHER) {
-      var other = document.getElementById(prefix + 'Other');
-      return other ? other.value.trim() : '';
-    }
-    return sel.value.trim();
-  }
-
   // Monotonic guard against stale async responses clobbering the current view. Each render
   // that overwrites #view claims a token; a late server response only writes if its token is
   // still current. Without this, e.g. an in-flight getAllTickets from "Back to Tickets" can
-  // overwrite the Review Jobs list you navigated to a moment later.
+  // overwrite the Foreman Review list you navigated to a moment later.
   var viewToken = 0;
   function nextViewToken() { return ++viewToken; }
 
@@ -1971,6 +1941,33 @@
     renderLanding();
   }
 
+  // A skid traveler's code is "ticket|coating date|…". In a ticket box marked data-scan only the
+  // part before the first "|" is kept. A scanner types the whole code at once, so the boxes hear
+  // nothing until it has finished (or Enter comes), then they get just the ticket.
+  (function () {
+    function scanBox(el) { return el && el.hasAttribute && el.hasAttribute('data-scan'); }
+    function cut(el) {
+      var v = String(el.value || ''), i = v.indexOf('|');
+      if (i === -1) return;
+      el.value = v.slice(0, i).trim();
+      el.__scanFix = true;
+      try { el.dispatchEvent(new Event('input', { bubbles: true })); } finally { el.__scanFix = false; }
+    }
+    document.addEventListener('input', function (e) {
+      var el = e.target;
+      if (!scanBox(el) || el.__scanFix || String(el.value || '').indexOf('|') === -1) return;
+      e.stopImmediatePropagation();   // the rest of the code is still coming
+      clearTimeout(el.__scanT);
+      el.__scanT = setTimeout(function () { cut(el); }, 120);
+    }, true);
+    document.addEventListener('keydown', function (e) {
+      var el = e.target;
+      if (e.key !== 'Enter' || !scanBox(el)) return;
+      clearTimeout(el.__scanT);
+      cut(el);
+    }, true);
+  })();
+
   // Tapping the logo goes to the main page from anywhere (an open work session asks first, as Back does).
   document.getElementById('homeLogo').onclick = function () {
     if (state.view === 'prodAdd' && currentRun) { askLeaveRun(); return; }
@@ -1984,7 +1981,13 @@
   // Single Back handler routed by the current view. The app has three top-level screens
   // (landing -> Litho / Production), each with their own drill-ins.
   document.getElementById('backBtn').onclick = function () {
-    // Drilled into a ticket from a job? Back returns to that job.
+    // Drilled into a ticket from a pass in Foreman Review? Back returns to that pass.
+    if (state.view === 'card' && state.returnToPass) {
+      var pid = state.returnToPass; state.returnToPass = null;
+      openLithoPass(pid);
+      return;
+    }
+    // Drilled into a ticket from an old job? Back returns to that job.
     if (state.view === 'card' && state.returnToJobId) {
       var jid = state.returnToJobId; state.returnToJobId = null;
       openJob(jid);
@@ -2004,7 +2007,12 @@
         if (countMode === 'reviewPromote' || countMode === 'reviewMissing') { countMode = 'walk'; renderCount(); return; }
         if (countMode === 'missing' || countMode === 'history') { countMode = countSummary ? 'summary' : 'walk'; renderCount(); return; }
         openLithoDept(); return;   // the count is in the Litho Department
-      case 'card': case 'review': case 'job': case 'createJob': case 'addTicket': case 'openJobs': openLitho(); return;
+      case 'card': openLitho(); return;
+      case 'addTicket': if (state.addTicketBack === 'line') { openLithoLine(); return; } openLitho(); return;   // added on the spot at the line -> the line
+      case 'job': openLithoReview(); return;               // an old job -> Foreman Review
+      case 'lithoLine': if (isLithoManager()) openLitho(); else openLithoDept(); return;
+      case 'lithoReview': openLitho(); return;
+      case 'lithoPass': openLithoReview(); return;
       case 'all': openLithoDept(); return;                 // litho home -> Litho Department chooser
       case 'lithoLogin': case 'moveWip': openLithoDept(); return;
       case 'lithoDept': renderLanding(); return;
@@ -4384,7 +4392,7 @@
     }
     var off = t.coatings.reduce(function (n, c) { return n + (marks[String(c.passNumber)] ? Number(c.cost) || 0 : 0); }, 0);
     var statusCtl = t.status === 'Pending'
-      ? '<span class="badge">Pending</span> <span class="sub">on ' + esc(t.jobId || 'a job') + ' — change it in Review Jobs</span>'
+      ? '<span class="badge">Pending</span> <span class="sub">on ' + esc(t.jobId || 'a job') + ' — change it in Foreman Review</span>'
       : '<select data-msst="' + esc(t.skidId) + '" style="min-width:120px">' + MS_STATUSES.map(function (st) {
           return '<option value="' + st + '"' + ((to || t.status) === st ? ' selected' : '') + '>' + st + '</option>';
         }).join('') + '</select>' + (to ? ' <span class="sub" style="color:#b26a00;font-weight:600">' + esc(t.status) + ' → ' + esc(to) + '</span>' : '');
@@ -5465,9 +5473,8 @@
   }
 
   // ---------------- Litho sign-in (pick your name) ----------------
-  // Tapping Litho Department asks who you are first. Managers get New Job + Review Jobs (and the
-  // full ticket list); everyone else gets New Job, Open Jobs and Add Ticket — no ticket list and
-  // no Review Jobs (approving is a manager's job).
+  // Tapping Litho Line asks who you are first. Managers get the line, Foreman Review, Add Ticket and
+  // the full ticket list; everyone else goes straight to the line screen (approving is a manager's job).
   //
   // This is a name picker, not a password: it sets whose name goes on the work and which screen
   // they see. The names are built in for now. To manage them from the Google Sheet later, add a
@@ -5483,7 +5490,7 @@
   function isLithoManager() { return !!(lithoUser && lithoUser.manager); }
   // Blocks manager-only screens for someone signed in without manager access.
   function managerOnly() {
-    if (lithoUser && !lithoUser.manager) { toast('Review Jobs is for managers'); return false; }
+    if (lithoUser && !lithoUser.manager) { toast(L('Foreman Review is for managers', 'La revisión del supervisor es para gerentes')); return false; }
     return true;
   }
 
@@ -5511,13 +5518,15 @@
     };
   }
 
-  // The signed-in Litho home: manager or worker view. Sub-screens' Back buttons land here.
+  // The signed-in Litho home. Sub-screens' Back buttons land here. Workers only scan, so theirs is
+  // the line screen.
   function openLitho() {
     if (!lithoUser) { openLithoLogin(); return; }
+    if (!isLithoManager()) { openLithoLine(); return; }
     state.view = 'all'; state.listView = 'all'; state.skid = null;
     nextViewToken();
     showTabbar(false); showBack(true); setDept('Litho');
-    if (isLithoManager()) renderAll(); else renderWorkerHome();
+    renderAll();
   }
 
   function lithoGreetingHtml() {
@@ -5532,24 +5541,6 @@
   }
 
   var BIG_BTN = 'width:100%;padding:26px;font-size:20px;margin-bottom:12px';
-  function renderWorkerHome() {
-    document.getElementById('view').innerHTML =
-      lithoGreetingHtml() +
-      '<button class="btn" id="openJobsBtn" style="' + BIG_BTN + '">Open Jobs — scan tickets</button>' +
-      '<button class="btn secondary" id="addTicketBtn" style="' + BIG_BTN + '">+ Add Ticket</button>';
-    wireLithoGreeting();
-    document.getElementById('openJobsBtn').onclick = openOpenJobs;
-    document.getElementById('addTicketBtn').onclick = function () { openAddTicket(''); };
-  }
-
-  // Open (unapproved) jobs to pick back up — the worker's way into a job someone started.
-  function openOpenJobs() {
-    state.view = 'openJobs';
-    var tok = nextViewToken();
-    showTabbar(false); showBack(true); setDept('Open Jobs');
-    document.getElementById('view').innerHTML = '<div id="openJobsBar"><div class="loading">Loading open jobs&hellip;</div></div>';
-    loadOpenJobsBar(tok, true);
-  }
 
   // ---------------- Litho Department chooser: Litho Line | Move To WIP ----------------
   function openLithoDept() {
@@ -6114,7 +6105,7 @@
       '<div class="card">' +
         '<h3 style="margin-top:0;font-size:15px">Add tickets</h3>' +
         '<div class="row" style="align-items:flex-end">' +
-          '<div class="field" style="flex:1;margin:0"><label>Ticket / Skid #</label><input id="mwAddInput" placeholder="scan or type…" autocomplete="off"></div>' +
+          '<div class="field" style="flex:1;margin:0"><label>Ticket / Skid #</label><input id="mwAddInput" data-scan placeholder="scan or type…" autocomplete="off"></div>' +
           '<button class="btn" id="mwAddBtn" style="margin-left:8px">+ Add</button>' +
         '</div>' +
         '<div id="mwPicker" style="margin-top:8px"></div>' +
@@ -7264,7 +7255,7 @@
           : '<div class="loading">Loading the tickets&hellip;</div>') +
       '</div>' +
       '<div class="card"><h3 style="margin-top:0;font-size:15px">Or add tickets one at a time</h3>' +
-        '<input id="lbSearch" placeholder="Type a ticket number&hellip;" autocomplete="off" value="' + esc(lb.search) + '">' +
+        '<input id="lbSearch" data-scan placeholder="Type a ticket number&hellip;" autocomplete="off" value="' + esc(lb.search) + '">' +
         '<div id="lbFound" style="margin-top:8px"></div></div>' +
       '<div class="card"><div class="row" style="align-items:center;justify-content:space-between">' +
           '<h3 style="margin:0;font-size:15px">Labels to print (' + picked + ')</h3>' +
@@ -8470,13 +8461,6 @@
     if (!w) toast(L('The browser blocked the print tab. Allow pop-ups for this site, then press Print again.', 'El navegador bloqueó la pestaña de impresión. Permita ventanas emergentes para este sitio y presione Imprimir otra vez.'));
   }
 
-  // Review Jobs is a button on the home screen (rendered by renderAll), wired to this.
-  function openReview() {
-    if (!managerOnly()) return;
-    enterDetailView();
-    renderReview();
-  }
-
   var activeFilter = 'all';
   Array.prototype.forEach.call(document.querySelectorAll('#tabbar button'), function (btn) {
     btn.onclick = function () {
@@ -8503,7 +8487,7 @@
   var allCache = [];
   var queueCache = []; // Current + WIP subset, for the job pickers (WIP = re-coat / another pass)
 
-  // Fewer server calls: the ticket list (and the open-jobs bar) is reused for LIST_FRESH_MS
+  // Fewer server calls: the ticket list is reused for LIST_FRESH_MS
   // instead of being reloaded every time you go back to a list. It's reloaded sooner if this
   // device saves anything (lastSaveAt, set by runMutation), and a search that finds nothing
   // re-checks the server (recheckOnMiss), so a ticket added elsewhere is still found.
@@ -8523,7 +8507,7 @@
   function searchBarHtml(id) {
     return '<div class="searchwrap">' +
       '<svg class="mag" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>' +
-      '<input id="' + id + '" placeholder="Search by ticket number&hellip;" autocomplete="off"></div>';
+      '<input id="' + id + '" data-scan placeholder="Search by ticket number&hellip;" autocomplete="off"></div>';
   }
 
   // Builds a labeled <select> field for a coating cascade. Options may be plain strings or
@@ -8570,12 +8554,6 @@
     queueCache = allCache.filter(function (t) { return (t.status === 'Current' || t.status === 'WIP') && !t.cutType; });   // loads are metals stock
   }
 
-  // After a skid is added to a job it's no longer Current, so drop it from the picker source
-  // immediately — otherwise it lingers as selectable until the background refresh lands.
-  function dropFromQueueCache(skidId) {
-    queueCache = queueCache.filter(function (q) { return q.skidId !== skidId; });
-  }
-
   function badgeClassFor(status) {
     if (status === 'Current') return 'notstarted';
     if (status === 'Pending') return 'inprogress';
@@ -8586,8 +8564,8 @@
     return 'notstarted';
   }
 
-  // Loads the combined ticket list into allCache once, then runs cb. Used by the New Job /
-  // production pickers which need every-status skids (queueCache is Current + WIP).
+  // Loads the combined ticket list into allCache once, then runs cb. Used by the line's scans and
+  // the production pickers, which need every-status skids (queueCache is Current + WIP).
   // Fetch only when there's no list yet, or this device saved something since the list loaded.
   function ensureAllCache(cb) {
     if (allCache.length && !savedSinceTicketsLoaded()) { cb(); return; }
@@ -8629,13 +8607,12 @@
     view.innerHTML =
       (lithoUser ? lithoGreetingHtml() : '') +
       '<div class="row" style="margin-bottom:12px">' +
-        '<button class="btn" id="newJobBtn" style="flex:1;padding:24px;font-size:19px">+ New Job</button>' +
-        '<button class="btn" id="reviewJobsBtn" style="flex:1;padding:24px;font-size:19px">Review Jobs</button>' +
+        '<button class="btn" id="llOpenBtn" style="flex:1;padding:24px;font-size:19px">' + esc(L('Litho Line — scan tickets', 'Línea de Litho — escanear tickets')) + '</button>' +
+        '<button class="btn" id="reviewBtn" style="flex:1;padding:24px;font-size:19px">' + esc(L('Foreman Review', 'Revisión del supervisor')) + '</button>' +
       '</div>' +
       '<div class="searchrow">' +
         '<button class="btn secondary" id="addTicketBtn" style="flex:1">+ Add Ticket</button>' +
       '</div>' +
-      '<div id="openJobsBar"></div>' +
       '<h3 style="margin:18px 0 8px;font-size:16px">Steel tickets</h3>' +
       '<div class="searchrow">' + searchBarHtml('mainSearch') + '</div>' +
       '<div class="tabbar" id="lithoFilters">' + chips + '</div>' +
@@ -8649,10 +8626,9 @@
         renderAllRows(s ? s.value : '');
       };
     });
-    document.getElementById('newJobBtn').onclick = openCreateJob;
-    document.getElementById('reviewJobsBtn').onclick = openReview;
+    document.getElementById('llOpenBtn').onclick = openLithoLine;
+    document.getElementById('reviewBtn').onclick = openLithoReview;
     document.getElementById('addTicketBtn').onclick = function () { openAddTicket(''); };
-    loadOpenJobsBar(tok);
     var searchInput = document.getElementById('mainSearch');
     searchInput.oninput = function () { renderAllRows(searchInput.value); };
     setActiveFilter(activeFilter);
@@ -8667,75 +8643,6 @@
       var c = document.getElementById('allListContainer');
       if (c && !allCache.length) c.innerHTML = '<div class="card empty">Error loading tickets: ' + esc(err.message) + '</div>';
     });
-  }
-
-  // Open (unapproved) jobs shown as tap-to-resume tiles above the ticket list, so an unfinished
-  // job survives a crash / walk-away — tapping one drops back into the add-tickets screen.
-  var openJobsCache = null, openJobsAt = 0;
-  function loadOpenJobsBar(tok, showEmpty) {
-    if (openJobsCache && lastSaveAt < openJobsAt && Date.now() - openJobsAt < LIST_FRESH_MS) { renderOpenJobsBar(openJobsCache, showEmpty); return; }
-    var sentAt = Date.now();
-    google.script.run.withSuccessHandler(function (jobs) {
-      openJobsCache = jobs || []; openJobsAt = sentAt;
-      if (tok !== viewToken) return;
-      renderOpenJobsBar(jobs, showEmpty);
-    }).withFailureHandler(function () {
-      var bar = document.getElementById('openJobsBar');
-      if (bar) bar.innerHTML = '';   // non-critical: just hide the bar if it can't load
-    }).getOpenJobs();
-  }
-
-  function renderOpenJobsBar(jobs, showEmpty) {
-    var bar = document.getElementById('openJobsBar');
-    if (!bar) return;
-    if (!jobs || !jobs.length) { bar.innerHTML = showEmpty ? '<div class="card empty">No open jobs right now. Start one with New Job.</div>' : ''; return; }
-    var rows = jobs.map(function (j) {
-      return '<div class="queue-item" data-resume="' + esc(j.jobId) + '">' +
-        '<div style="min-width:0">' +
-          '<div class="ticket-id" style="font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(j.description || '(untitled job)') + '</div>' +
-          '<div class="sub">' + esc(j.jobId) + ' &middot; ' + (j.ticketCount || 0) + ' ticket(s)</div>' +
-          (j.coatings ? '<div class="sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(j.coatings) + '</div>' : '') +
-        '</div>' +
-        '<div class="sub" style="white-space:nowrap;color:var(--accent);font-weight:600">Resume &rsaquo;</div>' +
-      '</div>';
-    }).join('');
-    bar.innerHTML =
-      '<div class="card">' +
-        '<h3 style="margin:0 0 4px;font-size:15px">Open jobs</h3>' +
-        '<div class="sub" style="margin-bottom:10px">Tap one to resume adding tickets or coatings.</div>' +
-        rows +
-      '</div>';
-    Array.prototype.forEach.call(bar.querySelectorAll('[data-resume]'), function (b) {
-      b.onclick = function () { resumeJob(b.getAttribute('data-resume')); };
-    });
-  }
-
-  // Resume an existing (unapproved) job into the same screen you see while creating a new job —
-  // the add-tickets step, with the job's id, description and coating recipe already filled in.
-  function resumeJob(jobId) {
-    state.view = 'createJob';
-    enterDetailView();
-    var view = document.getElementById('view');
-    var tok = viewToken;
-    view.innerHTML = '<div class="loading">Loading job&hellip;</div>';
-    google.script.run.withSuccessHandler(function (job) {
-      if (tok !== viewToken) return;
-      ensureRateData(function () {
-        if (tok !== viewToken) return;
-        // resumed: the person picking the job back up may not be who created it, so the add-ticket
-        // screen asks for their name rather than logging their tickets under the creator's.
-        currentJob = job.passMode ? passJobFrom(job, true)
-          : { jobId: job.jobId, description: job.description, coatings: job.coatings || [], operator: job.createdBy || '', notes: job.notes || '', resumed: true };
-        pjMode = '';
-        state.jobId = job.jobId;
-        // Seed the "added so far" list with the tickets already on the job (detail columns unknown here).
-        jobAddedTickets = (job.tickets || []).map(function (t) { return { ticket: t.ticket, skidId: t.skidId, sheetsRun: '', estimatedWeightUsed: '', testedBw: t.testedBw || '' }; });
-        renderCreateJobAddTickets();
-      });
-    }).withFailureHandler(function (err) {
-      if (tok !== viewToken) return;
-      view.innerHTML = '<div class="card empty">Error: ' + esc(err.message) + '</div>';
-    }).getJobDetail(jobId);
   }
 
   function ticketRowHtml(t) {
@@ -8805,8 +8712,13 @@
   }
 
   // ---------------- Add a ticket (manual entry, with steel specs) ----------------
-  function openAddTicket(prefillTicket) {
+  // after(result), when given, runs once the ticket is added instead of opening its card: the line
+  // adds a ticket it can't find this way, then scans it into the pass. Back returns to the line.
+  var addTicketAfter = null;
+  function openAddTicket(prefillTicket, after) {
     state.view = 'addTicket';
+    addTicketAfter = after || null;
+    state.addTicketBack = after ? 'line' : '';
     enterDetailView();
     renderAddTicket(prefillTicket || '');
   }
@@ -8835,6 +8747,8 @@
       var btn = this; btn.disabled = true; btn.textContent = 'Adding…';
       runMutation('createManualTicket', [ticket, fields, operator, newOpId()],
         function (result) {
+          var after = addTicketAfter; addTicketAfter = null;
+          if (after) { toast('Ticket added'); after(Object.assign({ ticket: ticket }, result || {})); return; }
           if (result && result.skidId) { toast('Ticket added'); openCard(result.skidId); }
           else { toast('Ticket added'); openLitho(); }
         },
@@ -8847,7 +8761,7 @@
 
   // ---------------- Ticket card (one detail view for every status) ----------------
   function openCard(skidId) {
-    state.view = 'card'; state.listView = 'all'; state.skid = skidId; state.returnToJobId = null; state.returnToSearch = false;
+    state.view = 'card'; state.listView = 'all'; state.skid = skidId; state.returnToJobId = null; state.returnToSearch = false; state.returnToPass = null;
     enterDetailView();
     renderCard();
   }
@@ -8967,8 +8881,12 @@
     if (status === 'Current') html += currentActionsHtml(card);
     if (status === 'WIP') html += wipActionsHtml(card);
     if (status === 'Pending') {
-      html += '<div class="card"><div class="sub">Ran as part of job <strong>' + esc(steel['Job ID'] || '') + '</strong>, ' +
-        'awaiting approval. Review and approve it from <strong>Review Jobs</strong> to move it to WIP.</div></div>';
+      var pj = String(steel['Job ID'] || '').trim();
+      html += '<div class="card"><div class="sub">' + esc(/^PASS-/i.test(pj)
+        ? L('Coated in pass ' + pj + ', waiting for the foreman. It goes to WIP once the foreman approves it in Foreman Review.',
+          'Recubierto en el pase ' + pj + ', esperando al supervisor. Pasa a WIP cuando el supervisor lo aprueba en la Revisión del supervisor.')
+        : L('Ran as part of old job ' + pj + ', waiting for approval. The foreman approves or removes it in Foreman Review.',
+          'Corrió como parte del trabajo viejo ' + pj + ', esperando aprobación. El supervisor lo aprueba o lo quita en la Revisión del supervisor.')) + '</div></div>';
     }
 
     if ((status === 'WIP' || status === 'Pending') && card.coatings && card.coatings.length) {
@@ -8989,11 +8907,11 @@
       var sk = el.getAttribute('data-fam');
       if (sk === card.skidId) return; // the current skid isn't a link to itself
       el.style.cursor = 'pointer';
-      // Keep the same Back destination (Search or the job) when hopping between family members.
+      // Keep the same Back destination (Search, the pass or the job) when hopping between family members.
       el.onclick = function () {
-        var rs = state.returnToSearch, rj = state.returnToJobId;
+        var rs = state.returnToSearch, rj = state.returnToJobId, rp = state.returnToPass;
         openCard(sk);
-        state.returnToSearch = rs; state.returnToJobId = rj;
+        state.returnToSearch = rs; state.returnToJobId = rj; state.returnToPass = rp;
       };
     });
     if (status === 'Current') wireCurrentActions(card);
@@ -9337,9 +9255,7 @@
     };
   }
 
-  // ---------------- Review Jobs (a day's coating runs, then approve -> WIP) ----------------
-  var reviewScope = 'pending'; // 'pending' = all pending jobs; 'all' = pending + approved
-
+  // ---------------- Dates ----------------
   function todayStr() {
     var d = new Date();
     return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
@@ -9349,61 +9265,6 @@
     var d = new Date();
     do { d.setDate(d.getDate() - 1); } while (d.getDay() === 0 || d.getDay() === 6);
     return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
-  }
-
-  function renderReview() {
-    state.view = 'review';
-    var view = document.getElementById('view');
-    var tok = nextViewToken();
-    var chips = [['pending', 'Pending'], ['all', 'All']].map(function (c) {
-      return '<button data-rscope="' + c[0] + '"' + (reviewScope === c[0] ? ' class="active"' : '') + '>' + c[1] + '</button>';
-    }).join('');
-    view.innerHTML =
-      '<div class="card">' +
-        '<h3 style="margin-top:0">Review jobs</h3>' +
-        '<div class="tabbar">' + chips + '</div>' +
-        '<div class="sub">' + (reviewScope === 'all' ? 'All jobs, newest first.' : 'All pending jobs, newest first.') +
-          ' Open one to add tickets/coatings and approve — approving moves its tickets to WIP.</div>' +
-      '</div>' +
-      '<div id="reviewList"><div class="loading">Loading jobs&hellip;</div></div>';
-    Array.prototype.forEach.call(view.querySelectorAll('[data-rscope]'), function (b) {
-      b.onclick = function () { reviewScope = b.getAttribute('data-rscope'); renderReview(); };
-    });
-    google.script.run.withSuccessHandler(function (jobs) {
-      if (tok !== viewToken) return;
-      renderReviewList(jobs);
-    }).withFailureHandler(function (err) {
-      if (tok !== viewToken) return;
-      var el = document.getElementById('reviewList');
-      if (el) el.innerHTML = '<div class="card empty">Error: ' + esc(err.message) + '</div>';
-    }).getOpenJobs(reviewScope === 'all');
-  }
-
-  function renderReviewList(jobs) {
-    var el = document.getElementById('reviewList');
-    if (!el) return;
-    if (!jobs || !jobs.length) { el.innerHTML = '<div class="card empty">' + (reviewScope === 'all' ? 'No jobs yet.' : 'No pending jobs.') + '</div>'; return; }
-    var html = '<div class="card">';
-    jobs.forEach(function (j) {
-      var approved = j.status === 'Approved';
-      var badge = approved ? '<span class="badge wip">Approved</span>' : '<span class="badge inprogress">Pending</span>';
-      // Created date next to every job; for an approved job also show when it ran (was approved).
-      var dateLine = 'Created ' + esc(j.createdAt || '—') + (approved && j.approvedAt ? ' &middot; Ran ' + esc(j.approvedAt) : '');
-      html += '<div class="queue-item" data-job="' + esc(j.jobId) + '">' +
-        '<div style="min-width:0">' +
-          '<div class="ticket-id">' + esc(j.description || '(untitled job)') + ' <span class="sub" style="font-weight:400">' + esc(j.jobId) + '</span></div>' +
-          '<div class="sub">' + esc(j.coatings || '') + '</div>' +
-          '<div class="sub">' + dateLine + '</div>' +
-          '<div class="sub">' + (j.ticketCount || 0) + ' ticket(s) &middot; by ' + esc(j.createdBy) + '</div>' +
-        '</div>' +
-        '<div style="text-align:right;white-space:nowrap">' + badge + '</div>' +
-      '</div>';
-    });
-    html += '</div>';
-    el.innerHTML = html;
-    Array.prototype.forEach.call(el.querySelectorAll('[data-job]'), function (row) {
-      row.onclick = function () { openJob(row.getAttribute('data-job')); };
-    });
   }
 
   function openJob(jobId) {
@@ -9426,1088 +9287,859 @@
     }).getJobDetail(state.jobId);
   }
 
+  // A job from before passes, still waiting (opened from Foreman Review). Tickets aren't added to
+  // it any more — new work goes through the line's passes. The foreman can open a ticket, take one
+  // out (it goes back to how it was), approve the job (its tickets go to WIP) or delete it once empty.
   function renderJobContent(view, job) {
-    var approved = job.status === 'Approved';
-    var html = '';
-
-    var totalLitho = (job.tickets || []).reduce(function (s, t) { return s + (Number(t.litho) || 0); }, 0);
-    // Look up a coating's Chem Code from the (already-loaded) rate data.
-    function coatingChem(c) {
-      var items = rateItems(c.group, c.sub) || [];
-      var m = items.filter(function (it) { return it.item === c.item; })[0];
-      if (!m && rateData.addons) m = rateData.addons.filter(function (it) { return it.item === c.item; })[0];
-      return m ? (m.chemCode || '') : '';
-    }
-    var coatingLis;
-    if (job.coatings && job.coatings.length) {
-      coatingLis = job.coatings.map(function (c) {
-        var chem = coatingChem(c);
-        return '<li>' + esc(c.item) + (c.sub ? ' (' + esc(c.sub) + ')' : '') +
-          (chem ? ' <span class="sub">&middot; Chem ' + esc(chem) + '</span>' : '') + '</li>';
-      });
-    } else {
-      coatingLis = String(job.coatingsSummary || '').split(' | ').filter(Boolean).map(function (c) { return '<li>' + esc(c) + '</li>'; });
-    }
-    if (job.passMode) {
-      coatingLis = (job.passes || []).map(function (p) {
-        var ch = (p.changes || []).length > 1 ? ' <span class="sub">&middot; lots changed ' + ((p.changes || []).length - 1) + 'x</span>' : '';
-        return '<li><strong>Pass ' + p.pass + ':</strong> ' + (p.pass === job.currentPass ? '<span class="badge inprogress">now</span> ' : (!p.started ? '<span class="sub">(not started)</span> ' : '')) + esc(p.item) + (p.sub ? ' (' + esc(p.sub) + ')' : '') + ' <span class="sub">&middot; ' + esc(p.line) + ' &middot; ' + p.tickets.length + ' ticket(s)</span>' +
-          '<div class="sub">🧪 ' + ((p.lots || []).length ? esc(passLotText(p.lots)) : 'no lots entered') + ch + '</div></li>';
-      });
-    }
-    var coatingsBlock = coatingLis.length
-      ? '<div style="margin-top:8px"><div class="sub">Coatings</div>' +
-          '<ul style="margin:4px 0 0;padding-left:20px;font-size:15px;line-height:1.6">' + coatingLis.join('') + '</ul></div>'
-      : '<div class="sub" style="margin-top:4px">Coatings: (none)</div>';
-
-    html += '<div class="card">' +
-      '<div class="ticket-id">' + esc(job.description || '(untitled job)') +
+    var approved = job.status === 'Approved', tks = job.tickets || [];
+    var totalLitho = tks.reduce(function (s, t) { return s + (Number(t.litho) || 0); }, 0);
+    var coats = (job.coatings || []).map(function (c) { return c.item + (c.sub ? ' (' + c.sub + ')' : ''); }).join(', ') || job.coatingsSummary || '';
+    var html = '<div class="card">' +
+      '<div class="ticket-id">' + esc(job.description || L('(untitled job)', '(trabajo sin nombre)')) +
         ' <span class="badge ' + (approved ? 'wip' : 'inprogress') + '">' + esc(job.status) + '</span>' +
         ' <span class="sub" style="font-weight:400">' + esc(job.jobId) + '</span></div>' +
-      coatingsBlock +
-      (job.notes ? '<div class="sub" style="margin-top:6px">Notes: ' + esc(job.notes) + '</div>' : '') +
-      '<div class="sub" style="margin-top:6px">Created by ' + esc(job.createdBy) + ' &middot; ' + esc(job.createdAt) + '</div>' +
-      (approved ? '<div class="sub">Approved by ' + esc(job.approvedBy) + ' &middot; ' + esc(job.approvedAt) + '</div>' : '') +
+      '<div class="sub" style="margin-top:6px">' + esc(L('Old job, from before passes.', 'Trabajo viejo, de antes de los pases.')) + '</div>' +
+      (coats ? '<div class="sub" style="margin-top:4px">' + esc(L('Coatings', 'Recubrimientos')) + ': ' + esc(coats) + '</div>' : '') +
+      (job.notes ? '<div class="sub" style="margin-top:4px">' + esc(L('Notes', 'Notas')) + ': ' + esc(job.notes) + '</div>' : '') +
+      '<div class="sub" style="margin-top:4px">' + esc(L('Created by', 'Creado por')) + ' ' + esc(job.createdBy) + ' &middot; ' + esc(job.createdAt) + '</div>' +
+      (approved ? '<div class="sub">' + esc(L('Approved by', 'Aprobado por')) + ' ' + esc(job.approvedBy) + ' &middot; ' + esc(job.approvedAt) + '</div>' : '') +
       '<div class="row" style="margin-top:10px">' +
-        '<div class="stat"><div class="num">' + money(totalLitho) + '</div><div class="label">Total litho cost</div></div>' +
-        '<div class="stat"><div class="num">' + job.tickets.length + '</div><div class="label">Tickets</div></div>' +
-      '</div>' +
-      '</div>';
+        '<div class="stat"><div class="num">' + money(totalLitho) + '</div><div class="label">' + esc(L('Total litho cost', 'Costo total de litho')) + '</div></div>' +
+        '<div class="stat"><div class="num">' + tks.length + '</div><div class="label">' + esc(L('Tickets', 'Tickets')) + '</div></div>' +
+      '</div></div>';
 
-    // Picked-ticket entry sits at the top (like New Job) so the sheets/notes form appears
-    // above the search when you select a ticket, instead of below the results.
-    if (!approved) html += '<div class="card" id="jobReviewPicked" style="display:none"></div>';
-
-    // Tickets on the job
-    html += '<div class="card"><h3 style="margin-top:0;font-size:15px">Tickets on this job (' + job.tickets.length + ')</h3>';
-    if (!job.tickets.length) html += '<div class="sub">None yet.</div>';
+    html += '<div class="card"><h3 style="margin-top:0;font-size:15px">' + esc(L('Tickets on this job', 'Tickets en este trabajo')) + ' (' + tks.length + ')</h3>';
+    if (!tks.length) html += '<div class="sub">' + esc(L('None.', 'Ninguno.')) + '</div>';
     else {
-      html += '<div class="sub" style="margin-bottom:8px">Tap a ticket number to view it and change or remove its coatings.</div>';
-      html += '<table><thead><tr><th>Ticket</th><th>Skid</th><th>BW</th><th>Tested BW</th><th>Status</th><th>Litho</th>' + (approved ? '' : '<th></th>') + '</tr></thead><tbody>';
-      job.tickets.forEach(function (t) {
+      html += '<div class="sub" style="margin-bottom:8px">' + esc(L('Tap a ticket number to open it.', 'Toque un número de ticket para abrirlo.')) + '</div>';
+      html += '<table><thead><tr><th>' + esc(L('Ticket', 'Ticket')) + '</th><th>BW</th><th>' + esc(L('Tested BW', 'BW probado')) + '</th><th>' + esc(L('Status', 'Estado')) + '</th><th>Litho</th>' + (approved ? '' : '<th></th>') + '</tr></thead><tbody>';
+      tks.forEach(function (t) {
         html += '<tr><td><span class="ticket-link" data-open-skid="' + esc(t.skidId) + '">' + esc(t.ticket) + '</span></td>' +
-          '<td class="sub">' + esc(t.skidId) + '</td><td>' + esc(t.bw) + '</td><td>' + (t.testedBw !== undefined && t.testedBw !== '' ? esc(t.testedBw) : '&mdash;') + '</td>' +
+          '<td>' + esc(t.bw) + '</td><td>' + (t.testedBw !== undefined && t.testedBw !== '' ? esc(t.testedBw) : '&mdash;') + '</td>' +
           '<td>' + esc(t.status) + '</td><td>' + money(t.litho) + '</td>' +
-          (approved ? '' : '<td><button class="btn secondary" style="padding:4px 8px;font-size:12px" data-remove="' + esc(t.skidId) + '">Remove</button></td>') +
+          (approved ? '' : '<td><button class="btn secondary" style="padding:4px 8px;font-size:12px" data-remove="' + esc(t.skidId) + '">' + esc(L('Remove', 'Quitar')) + '</button></td>') +
           '</tr>';
       });
       html += '</tbody></table>';
     }
     html += '</div>';
 
-    if (!approved) {
-      // Add a ticket — collapsed behind a button; pressing it opens the search + list.
-      html += '<div class="card"><h3 style="margin-top:0;font-size:15px">Add a ticket</h3>' +
-        '<button class="btn secondary" id="showAddTicketBtn" style="width:100%">+ Add Tickets</button>' +
-        '<div id="jobAddTicketArea" style="display:none;margin-top:10px">' +
-          searchBarHtml('jobReviewSearch') +
-          '<div id="jobReviewPicker" style="margin-top:10px"></div>' +
-        '</div>' +
-        '</div>';
-
-      // Add a coating to the recipe (a pass-by-pass job goes back to its pass screen instead)
-      if (job.passMode) html += '<div class="card"><button class="btn" id="jrContinue" style="width:100%;padding:14px">▶ Open the job — scan / passes</button></div>';
-      else html += '<div class="card"><h3 style="margin-top:0;font-size:15px">Add a coating to this job</h3>' +
-        '<div class="sub" style="margin-bottom:8px">Applies to every ticket already on the job.</div>' +
-        '<div class="row">' +
-          selectField('jrGroup', 'Size / Group', rateGroups(), null) +
-          selectField('jrSub', '#OUT', [], null) +
-          selectField('jrItem', 'Coating Item', [], null) +
-          selectField('jrChem', 'Chem Code', [], null) +
-        '</div>' +
-        operatorFieldHtml('jrOperator') +
-        '<div id="jrCostPreview" class="sub" style="margin:6px 0"></div>' +
-        '<button class="btn" id="jrAddCoatingBtn">Add Coating</button>' +
-        '</div>';
-
-      // Approve
-      html += '<div class="card"><h3 style="margin-top:0;font-size:15px">Approve job</h3>' +
-        '<div class="sub" style="margin-bottom:10px">Approving moves ' + job.tickets.length + ' ticket(s) to WIP and locks the job.</div>' +
-        foremanFieldHtml('approveForeman', 'Foreman name') +
-        '<button class="btn success" id="approveJobBtn"' + (job.tickets.length ? '' : ' disabled') + '>Approve &amp; Send to WIP</button>' +
-        (job.tickets.length ? '' : '<div class="sub" style="margin-top:8px">Add at least one ticket first.</div>') +
-        '</div>';
-
-      // Delete a job created by mistake. Only an empty job can be deleted here; a job with
-      // tickets must have them removed first (each ticket returns to Current).
-      html += '<div class="card"><h3 style="margin-top:0;font-size:15px">Delete job</h3>' +
-        (job.tickets.length
-          ? '<div class="sub">This job has ' + job.tickets.length + ' ticket(s). Remove them above first — each returns to Current — then you can delete the empty job.</div>'
-          : '<div class="sub" style="margin-bottom:10px">Permanently removes this empty job. Use this for a job created by mistake.</div>' +
-            '<button class="btn warn" id="deleteJobBtn" style="width:100%">Delete this job</button>') +
-        '</div>';
+    if (!approved && tks.length) {
+      html += '<div class="card"><h3 style="margin-top:0;font-size:15px">' + esc(L('Approve job', 'Aprobar trabajo')) + '</h3>' +
+        '<div class="sub" style="margin-bottom:10px">' + esc(L('Approving moves its ' + tks.length + ' ticket(s) to WIP and locks the job.', 'Al aprobar, sus ' + tks.length + ' ticket(s) pasan a WIP y el trabajo se cierra.')) + '</div>' +
+        '<button class="btn success" id="approveJobBtn" style="width:100%">' + esc(L('Approve & send to WIP', 'Aprobar y mandar a WIP')) + '</button></div>';
     }
-
+    if (!approved && !tks.length) {
+      html += '<div class="card"><h3 style="margin-top:0;font-size:15px">' + esc(L('Delete job', 'Borrar trabajo')) + '</h3>' +
+        '<div class="sub" style="margin-bottom:10px">' + esc(L('This job has no tickets. Delete it so it leaves the list.', 'Este trabajo no tiene tickets. Bórrelo para que salga de la lista.')) + '</div>' +
+        '<button class="btn warn" id="deleteJobBtn" style="width:100%">' + esc(L('Delete this job', 'Borrar este trabajo')) + '</button></div>';
+    }
     view.innerHTML = html;
     wireJobReview(job, approved);
   }
 
   function wireJobReview(job, approved) {
-    // Tap a ticket to open its full detail (coating editor, history). Works whatever the job
-    // status — approved jobs' tickets are WIP and can still have coatings corrected. Back
-    // returns to this job.
+    // A ticket opens its card (Back returns to this job).
     Array.prototype.forEach.call(document.querySelectorAll('[data-open-skid]'), function (el) {
       el.onclick = function () { openTicketFromJob(el.getAttribute('data-open-skid'), job.jobId); };
     });
-
     if (approved) return;
-
-    // Remove ticket buttons
     Array.prototype.forEach.call(document.querySelectorAll('[data-remove]'), function (btn) {
       btn.onclick = function () {
         var sk = btn.getAttribute('data-remove');
-        showConfirm('Remove ticket', 'Remove skid ' + sk + ' from this job? Its pending coatings are voided.', function () {
+        var t = (job.tickets || []).filter(function (x) { return x.skidId === sk; })[0] || { ticket: sk };
+        showConfirm(L('Remove ticket', 'Quitar ticket'), L('Take ticket ' + t.ticket + ' off this job? Its coatings from the job come off.', '¿Quitar el ticket ' + t.ticket + ' de este trabajo? Se quitan sus recubrimientos del trabajo.'), function () {
           btn.disabled = true;
-          runMutation('removeTicketFromJob', [state.jobId, sk, currentApprover(), newOpId()],
+          runMutation('removeTicketFromJob', [state.jobId, sk, lithoName(), newOpId()],
             function () { renderJob(); },
-            function (err) { showModal({ title: 'Could not remove', message: err.message, confirmText: 'OK' }); btn.disabled = false; });
-        }, 'Remove', 'secondary');
+            function (err) { showModal({ title: L('Could not remove', 'No se pudo quitar'), message: err.message, confirmText: 'OK' }); btn.disabled = false; });
+        }, L('Remove', 'Quitar'), 'secondary');
       };
     });
-
-    // Ticket picker stays hidden until "Add Tickets" is pressed (Current skids only).
-    var showAddBtn = document.getElementById('showAddTicketBtn');
-    if (showAddBtn) showAddBtn.onclick = function () {
-      var area = document.getElementById('jobAddTicketArea');
-      if (area) area.style.display = 'block';
-      showAddBtn.style.display = 'none';
-      ensureAllCache(function () { renderJobReviewPicker(''); });
-      var search = document.getElementById('jobReviewSearch');
-      if (search) { search.oninput = function () { renderJobReviewPicker(search.value); }; search.focus(); }
-    };
-
-    // Add-coating cascade
-    var jrGroup = document.getElementById('jrGroup'), jrSub = document.getElementById('jrSub'),
-        jrItem = document.getElementById('jrItem'), jrChem = document.getElementById('jrChem'),
-        jrCost = document.getElementById('jrCostPreview');
-    var jrContinue = document.getElementById('jrContinue');
-    if (jrContinue) jrContinue.onclick = function () { resumeJob(job.jobId); };
-    if (jrGroup) wireCoatingCascade(jrGroup, jrSub, jrItem, jrChem, jrCost, function (c) { return 'Adds ' + money(c) + ' per ticket.'; });
-    if (jrGroup) document.getElementById('jrAddCoatingBtn').onclick = function () {
-      var operator = document.getElementById('jrOperator').value.trim();
-      if (!jrGroup.value || !jrItem.value) { toast('Pick a group and coating item'); return; }
-      if (!operator) { toast('Enter an operator name'); return; }
-      var btn = document.getElementById('jrAddCoatingBtn'); btn.disabled = true;
-      runMutation('addCoatingToJob', [state.jobId, { group: jrGroup.value, sub: jrSub.value, item: jrItem.value }, operator, newOpId()],
-        function () { toast('Coating added to job'); renderJob(); },
-        function (err) { showModal({ title: 'Could not add coating', message: err.message, confirmText: 'OK' }); btn.disabled = false; });
-    };
-
-    // Approve
-    wireForemanField('approveForeman');
     var approveBtn = document.getElementById('approveJobBtn');
     if (approveBtn) approveBtn.onclick = function () {
-      var operator = currentApprover();
-      if (!operator) { toast('Select or enter a foreman name'); return; }
-      showConfirm('Approve job', 'Approve ' + state.jobId + ' and move ' + job.tickets.length + ' ticket(s) to WIP?', function () {
+      var n = (job.tickets || []).length;
+      showConfirm(L('Approve job', 'Aprobar trabajo'), L('Approve ' + state.jobId + ' and move ' + n + ' ticket(s) to WIP?', '¿Aprobar ' + state.jobId + ' y pasar ' + n + ' ticket(s) a WIP?'), function () {
         approveBtn.disabled = true;
-        runMutation('approveJob', [state.jobId, operator, newOpId()],
-          function () { showInfo('Job approved', 'All tickets moved to WIP.', function () { renderJob(); }); },
-          function (err) { showModal({ title: 'Could not approve', message: err.message, confirmText: 'OK' }); approveBtn.disabled = false; });
-      }, 'Approve');
+        runMutation('approveJob', [state.jobId, lithoName(), newOpId()],
+          function () { showInfo(L('Job approved', 'Trabajo aprobado'), L('Its tickets moved to WIP.', 'Sus tickets pasaron a WIP.'), openLithoReview); },
+          function (err) { showModal({ title: L('Could not approve', 'No se pudo aprobar'), message: err.message, confirmText: 'OK' }); approveBtn.disabled = false; });
+      }, L('Approve', 'Aprobar'));
     };
-
-    // Delete job (only shown for an empty, unapproved job)
     var deleteBtn = document.getElementById('deleteJobBtn');
     if (deleteBtn) deleteBtn.onclick = function () {
-      showConfirm('Delete job', 'Delete ' + (job.description || job.jobId) + '? This can\'t be undone.', function () {
+      showConfirm(L('Delete job', 'Borrar trabajo'), L('Delete ' + (job.description || job.jobId) + '? This can\'t be undone.', '¿Borrar ' + (job.description || job.jobId) + '? No se puede deshacer.'), function () {
         deleteBtn.disabled = true;
-        runMutation('deleteJob', [state.jobId, currentApprover(), newOpId()],
-          function () { toast('Job deleted'); openReview(); },
-          function (err) { showModal({ title: 'Could not delete', message: err.message, confirmText: 'OK' }); deleteBtn.disabled = false; });
-      }, 'Delete', 'warn');
+        runMutation('deleteJob', [state.jobId, lithoName(), newOpId()],
+          function () { toast(L('Job deleted', 'Trabajo borrado')); openLithoReview(); },
+          function (err) { showModal({ title: L('Could not delete', 'No se pudo borrar'), message: err.message, confirmText: 'OK' }); deleteBtn.disabled = false; });
+      }, L('Delete', 'Borrar'), 'warn');
     };
   }
 
-  function currentApprover() {
-    var f = foremanValue('approveForeman');
-    if (f) return f;
-    var el = document.getElementById('jrOperator');
-    return el ? el.value.trim() : '';
-  }
 
-  function renderJobReviewPicker(term) {
-    var c = document.getElementById('jobReviewPicker');
-    if (!c) return;
-    term = (term || '').trim().toLowerCase();
-    var rows = (term ? queueCache.filter(function (q) { return String(q.ticket).toLowerCase().indexOf(term) !== -1; }) : queueCache.slice(0, 15));
-    if (!rows.length) {
-      var checking = recheckOnMiss(term, function () { var i = document.getElementById('jobReviewSearch'); if (i) renderJobReviewPicker(i.value); });
-      c.innerHTML = '<div class="sub">No Current tickets match.' + (checking ? CHECKING_HTML : '') + '</div>'; return;
-    }
-    var html = '';
-    rows.forEach(function (q) {
-      html += '<div class="queue-item" style="padding:6px 0"><div style="min-width:0">' +
-        '<span class="ticket-id" style="font-size:14px">' + esc(q.ticket) + '</span> <span class="sub">' + esc(q.endUse) + ' &middot; ' + esc(q.qty || 0) + ' sheets</span></div>' +
-        '<button class="btn secondary" style="padding:6px 10px;font-size:13px" data-pick="' + esc(q.skidId) + '">Select</button></div>';
-    });
-    c.innerHTML = html;
-    Array.prototype.forEach.call(c.querySelectorAll('[data-pick]'), function (btn) {
-      btn.onclick = function () {
-        var sk = btn.getAttribute('data-pick');
-        renderJobReviewPicked(sk, queueCache.filter(function (q) { return q.skidId === sk; })[0]);
-      };
-    });
-  }
-
-  function renderJobReviewPicked(skidId, entry) {
-    var card = document.getElementById('jobReviewPicked');
-    var origQty = entry ? Number(entry.qty) || 0 : 0;
-    card.style.display = 'block';
-    card.innerHTML = '<h3 style="margin-top:0;font-size:15px">Add ticket to job</h3>' +
-      '<div class="ticket-id">' + esc(entry ? entry.ticket : skidId) + '</div>' +
-      (origQty > 0
-        ? '<div class="field"><label>Sheets run (of ' + esc(origQty) + ')</label><input type="number" inputmode="numeric" id="jrSheets" value="' + esc(origQty) + '" min="1" max="' + esc(origQty) + '"></div>' +
-          '<label style="display:flex;align-items:center;gap:8px;font-size:14px;margin-bottom:6px"><input type="checkbox" id="jrPartial" style="width:18px;height:18px"> Partial skid — return leftovers to Current</label>'
-        : '') +
-      operatorFieldHtml('jrPickOperator') +
-      testedBwFieldHtml('jrTestedBw', entry) +
-      '<div class="field"><label>Litho Notes (optional)</label><input id="jrLithoNote"></div>' +
-      '<button class="btn" id="jrAddTicketBtn">Add to Job</button>';
-    if (card.scrollIntoView) card.scrollIntoView({ block: 'start' });
-    clampSheets(document.getElementById('jrSheets'), origQty);
-    document.getElementById('jrAddTicketBtn').onclick = function () {
-      var operator = document.getElementById('jrPickOperator').value.trim();
-      if (!operator) { toast('Enter an operator name'); return; }
-      var sheets = document.getElementById('jrSheets') ? document.getElementById('jrSheets').value : '';
-      var partial = document.getElementById('jrPartial') ? document.getElementById('jrPartial').checked : false;
-      var lithoNote = document.getElementById('jrLithoNote').value;
-      var sErr = sheetsError(sheets, origQty);
-      if (sErr) { toast(sErr); return; }
-      var testedBw = readTestedBw('jrTestedBw');
-      if (testedBw === null) { toast('Tested BW must be a number, e.g. ' + testedBwExample(entry)); return; }
-      var btn = document.getElementById('jrAddTicketBtn'); btn.disabled = true;
-      runMutation('jobAddTicket', [state.jobId, skidId, sheets, partial, lithoNote, operator, newOpId(), '', testedBw],
-        function (result) {
-          toast('Ticket added');
-          warnIfTestedBwDropped(testedBw, result);
-          dropFromQueueCache(skidId); // no longer Current — keep it out of the picker; the list reloads on the next visit
-          renderJob();
-        },
-        function (err) { showModal({ title: 'Could not add ticket', message: err.message, confirmText: 'OK' }); btn.disabled = false; });
-    };
-  }
-
-  // ---------------- Create Job (multi-coating recipe) ----------------
-  // A job carries a recipe of one or more coatings. Every ticket added to the job gets
-  // the whole recipe applied and lands in Pending, awaiting review/approval in Review Jobs.
-  var currentJob = null; // { jobId, description, coatings:[...], operator, notes }
-  var jobCoatings = [];   // recipe being built in step 1, before the job is created
-  var jobAddedTickets = []; // running list of tickets added so far, for display
-
-  function openCreateJob() {
-    currentJob = null;
-    jobCoatings = [];
-    jobAddedTickets = [];
-    state.view = 'createJob';
-    enterDetailView();
-    renderCreateJobSetup();
-  }
-
-  // Step 1 (the foreman): describe the job, pick the line once, and list every pass — its coating and,
-  // if known, the material lots. Workers then only scan (renderPassJob).
-  var newPasses = [];   // the passes being set up: [{group, sub, item, lots}]
-  function renderCreateJobSetup() {
-    var view = document.getElementById('view');
-    passPick = passNew(LITHO_LINES[0], []);
-    pjMode = '';
-    newPasses = [];
-    view.innerHTML = '<div class="card">' +
-      '<h3 style="margin-top:0">New Job</h3>' +
-      '<div class="sub" style="margin-bottom:12px">Pick the line and set up every pass. Workers then just scan the tickets (and lot labels) at each pass.</div>' +
-      '<div class="field"><label>Job description</label><input id="jobName" placeholder="e.g. White coat run, 7/1 morning"></div>' +
-      '<div class="row">' +
-        operatorFieldHtml('jobOperator') +
-        '<div class="field"><label>Notes (optional)</label><input id="jobNotes" placeholder="e.g. re-run, color match"></div>' +
-      '</div>' +
-      '<div class="sub" style="margin:6px 0">Line (the whole job runs on it)</div><div id="psLines" style="display:flex;gap:8px;flex-wrap:wrap"></div>' +
-      '</div>' +
-      '<div class="card"><h3 style="margin-top:0;font-size:15px">Passes</h3><div id="npList"></div></div>' +
-      '<div class="card"><h3 style="margin-top:0;font-size:15px" id="npTitle"></h3>' +
-        '<div class="field"><label>Can Fitting Size (sets the Size / Group)</label><select id="psCanSize"><option value="">-- pick a can size --</option></select></div>' +
-        '<div class="row">' + selectField('psGroup', 'Size / Group', rateGroups(), null) + selectField('psSub', '#OUT', [], null) +
-          selectField('psItem', 'Coating Item', [], null) + selectField('psChem', 'Chem Code', [], null) + '</div>' +
-        '<div class="sub" id="psCost"></div>' +
-        '<div class="sub" style="margin:12px 0 6px"><b>Lots on this pass</b> (optional — workers can scan them at the line)</div><div id="plBox"></div>' +
-        '<button class="btn secondary" id="npAdd" style="width:100%;margin-top:12px"></button>' +
-      '</div>' +
-      '<div class="card"><button class="btn" id="startJobSetupBtn" style="width:100%;padding:16px;font-size:17px">Create Job</button></div>';
-    renderNewPasses();
-    ensureRateData(function () {
-      var g = document.getElementById('psGroup');
-      if (g && g.options.length < 2) rateGroups().forEach(function (x) { var o = document.createElement('option'); o.value = x; o.textContent = x; g.appendChild(o); });
-      wirePassSetup(1);
-    });
-
-    // The pass in the picker (if any), checked; null when the picker is empty.
-    function pickerPass(strict) {
-      var c = passCoating();
-      if (!c.group || !c.item) { if (strict) toast('Pick a size/group and coating item'); return null; }
-      if (!passLotsReady()) return false;
-      return { group: c.group, sub: c.sub, item: c.item, lots: passPick.lots.slice() };
-    }
-    function resetPicker() {
-      var it = document.getElementById('psItem');
-      if (it) it.value = '';
-      var ch = document.getElementById('psChem');
-      if (ch) ch.value = '';
-      var cost = document.getElementById('psCost');
-      if (cost) cost.textContent = '';
-      passPick.lots = []; passPick.ask = null;
-      renderPassLots();
-    }
-    document.getElementById('npAdd').onclick = function () {
-      var p = pickerPass(true);
-      if (!p) return;
-      newPasses.push(p);
-      resetPicker();
-      renderNewPasses();
-      toast('Pass ' + newPasses.length + ' added — add the next one or create the job');
-    };
-    document.getElementById('startJobSetupBtn').onclick = function () {
-      var jobName = document.getElementById('jobName').value.trim();
-      var operator = document.getElementById('jobOperator').value.trim();
-      var notes = document.getElementById('jobNotes').value;
-      // A pass still in the picker counts (copied, so a failed try can't add it twice).
-      var p = pickerPass(false);
-      if (p === false) return;
-      var list = newPasses.concat(p ? [p] : []);
-      if (!list.length) { toast('Set up at least one pass'); return; }
-      if (!operator) { toast('Enter an operator name'); return; }
-      var btn = document.getElementById('startJobSetupBtn');
-      btn.disabled = true; btn.textContent = 'Creating job…';
-      var passes = list.map(function (x) { return { group: x.group, sub: x.sub, item: x.item, line: passPick.line, lots: x.lots }; });
-      runMutation('createJob', [jobName, operator, passes, notes, newOpId()],
-        function (result) {
-          lastOperator = operator;
-          mtData = null;   // new lots / loads: read the materials again next time
-          state.jobId = result.jobId;
-          google.script.run.withSuccessHandler(function (d) {
-            currentJob = passJobFrom(d, false);
-            jobAddedTickets = [];
-            renderCreateJobAddTickets();
-          }).withFailureHandler(function () { resumeJob(result.jobId); }).getJobDetail(result.jobId);
-        },
-        function (err) {
-          showModal({ title: 'Could not create the job', message: err.message, confirmText: 'OK' });
-          btn.disabled = false; btn.textContent = 'Create Job';
-        });
-    };
-  }
-  function renderNewPasses() {
-    var box = document.getElementById('npList');
-    if (!box) return;
-    box.innerHTML = newPasses.length ? newPasses.map(function (p, i) {
-      return '<div class="queue-item" style="padding:8px 0"><div style="min-width:0"><span class="ticket-id" style="font-size:15px">Pass ' + (i + 1) + ': ' + esc(p.item) + '</span> ' +
-        '<span class="sub">' + esc(p.group) + (p.sub ? ' / ' + esc(p.sub) : '') + '</span>' +
-        '<div class="sub">🧪 ' + (p.lots.length ? esc(passLotText(p.lots)) : 'lots scanned at the line') + '</div></div>' +
-        '<button class="btn secondary" style="padding:6px 10px;font-size:13px" data-nprm="' + i + '">Remove</button></div>';
-    }).join('') : '<div class="sub">No passes yet. Set up pass 1 below.</div>';
-    Array.prototype.forEach.call(box.querySelectorAll('[data-nprm]'), function (b) {
-      b.onclick = function () { newPasses.splice(Number(b.getAttribute('data-nprm')), 1); renderNewPasses(); };
-    });
-    var n = newPasses.length + 1;
-    var t = document.getElementById('npTitle');
-    if (t) t.textContent = 'Pass ' + n;
-    var a = document.getElementById('npAdd');
-    if (a) a.textContent = '+ Add pass ' + n + ' and set up another';
-  }
-
-  // ----- Pass-by-pass jobs -----
-  // The foreman sets up every pass; the line runs one pass at a time. Workers scan each ticket at
-  // every pass — a scan goes into the pass running now, and a ticket is never moved on by itself.
-  // When the line changes over, a worker starts the next pass. The job keeps its place overnight.
-  // The lots: set by the foreman, or scanned by workers (a lot label replaces that material's lot).
+  // ================= LITHO LINE: passes ======================================================
+  // The line works in passes: one coating for one customer at a time. The operator starts a pass
+  // (the chem code they write on the ticket finds the coating; the customer is required, never G/P)
+  // and scans every ticket that goes through. Anything new is a new pass, which ends the last one.
+  // A ticket's first scan ever asks its Tested BW (once per ticket, no skipping). Each iPad
+  // remembers its line. The foreman checks and approves the passes in Foreman Review; a ticket goes
+  // to WIP once all its passes are approved.
   var LITHO_LINES = ['Litho Line 3', 'Litho Line 1'];
-  var passPick = null;   // the lots being picked: { line, lots:[{lot, product, type, isNew}], ask }
-  var pjMode = '';       // the job screen's open panel: '' | 'lots' (change lots) | 'add' (foreman adds a pass)
+  var llData = null;      // getLithoLine(): { line, pass: {passId, item, chemCode, customer, tickets[]} | null, customers }
+  var llMode = '';        // '' | 'new' (the New pass form is open)
+  var llNew = null;       // the New pass form: { code, coat: {item, chemCode} | null, customer }
+  var llBusy = false;     // a scan is being saved
+  var llPending = null;   // a ticket just added on the spot: scanned in once the line is back
+  var llLineMem = '';     // the line, if this browser can't store it
+  function lithoLineSaved() {
+    var v = '';
+    try { v = localStorage.getItem('cscLithoLine') || ''; } catch (e) { /* no storage */ }
+    return v || llLineMem;
+  }
+  function saveLithoLine(l) {
+    llLineMem = l || '';
+    try { if (l) localStorage.setItem('cscLithoLine', l); else localStorage.removeItem('cscLithoLine'); } catch (e) { /* kept in memory */ }
+  }
+  // Whose name goes on line and foreman work: the signed-in Litho name.
+  function lithoName() { return lithoUser ? lithoUser.name : (lastOperator || ''); }
+  function cleanCustomer(v) { return String(v == null ? '' : v).replace(/\s+/g, ' ').trim(); }
+  function isGenericCustomer(v) { var s = cleanCustomer(v).toUpperCase().replace(/[^A-Z]/g, ''); return s === 'GP' || s === 'GENERAL' || s === 'GENERALPURPOSE'; }
+  function customerProblem(v) {
+    var c = cleanCustomer(v);
+    if (!c) return L('Enter the customer this run is for.', 'Escriba el cliente de esta corrida.');
+    if (isGenericCustomer(c)) return L('Pick the customer this run is for — not G/P.', 'Escoja el cliente de esta corrida — no G/P.');
+    return '';
+  }
+  // A Worker that hasn't been updated yet doesn't know the pass calls: say so plainly.
+  function passErrText(err) {
+    var m = String((err && err.message) || err || '');
+    if (/Unknown function/i.test(m)) return L('The server needs an update first. Tell the office: paste the new worker.js into Cloudflare (lithofloor).',
+      'Primero hay que actualizar el servidor. Avise a la oficina: pegar el nuevo worker.js en Cloudflare (lithofloor).');
+    return m;
+  }
+  function passErrModal(title, err, after) { showModal({ title: title, message: passErrText(err), confirmText: 'OK', onConfirm: after }); }
+  // The part of a scan before the first "|": a skid traveler's code is "ticket|coating date|…".
+  function scanTerm(v) { var s = String(v == null ? '' : v), i = s.indexOf('|'); return (i === -1 ? s : s.slice(0, i)).trim(); }
 
-  function passJobFrom(d, resumed) {
-    var passes = d.passes || [];
-    return { jobId: d.jobId, description: d.description, operator: d.createdBy || '', notes: d.notes || '', resumed: !!resumed,
-      coatings: d.coatings || [], passMode: true, passes: passes, tickets: d.tickets || [], currentPass: d.currentPass || passes.length || 1 };
+  // ---- Coatings from the rate table, found by chem code ----
+  // Every coating once, with its chem code(s). Ones marked DO NOT USE are left out.
+  function passCoatings() {
+    var by = {}, out = [];
+    (rateData.groups || []).forEach(function (g) {
+      var node = rateData.tree[g];
+      if (!node) return;
+      Object.keys(node.items || {}).forEach(function (sub) {
+        (node.items[sub] || []).forEach(function (it) {
+          var name = String(it.item || '').trim();
+          if (!name || /DO NOT USE/i.test(name)) return;
+          var c = by[name];
+          if (!c) { c = by[name] = { item: name, codes: [] }; out.push(c); }
+          var code = String(it.chemCode || '').trim();
+          if (code && c.codes.indexOf(code) === -1) c.codes.push(code);
+        });
+      });
+    });
+    out.forEach(function (c) { c.chemCode = c.codes.join(' / '); });
+    return out;
   }
-  function passCurrent(j) { return (j.passes || [])[(j.currentPass || 1) - 1] || (j.passes || [])[0]; }
-  function passNew(line, lots) {
-    return { line: line || LITHO_LINES[0], ask: null,
-      lots: (lots || []).map(function (l) { return { lot: l.lot, product: l.product || '', type: l.type || '' }; }) };
-  }
-  function passLotText(lots) { return (lots || []).map(function (l) { return l.lot + (l.product ? ' (' + l.product + ')' : ''); }).join(', '); }
-  // A lot still typed in the box (or a question not answered) would be lost: ask first.
-  function passLotsReady() {
-    var box = document.getElementById('plLot');
-    if (box && box.value.trim()) { var v = box.value; box.value = ''; plAddLot(v); }
-    if (passPick.ask) { toast('Answer the question about lot ' + passPick.ask.lot + ' first'); return false; }
-    return true;
-  }
-
-  // Line buttons, the coating cascade (with the can size if it's there) and the lots box.
-  function passSetupHtml(n, group) {
-    return '<div class="card"><h3 style="margin-top:0">Pass ' + n + '</h3>' +
-      '<div class="row">' + selectField('psGroup', 'Size / Group', rateGroups(), group || null) + selectField('psSub', '#OUT', [], null) +
-        selectField('psItem', 'Coating Item', [], null) + selectField('psChem', 'Chem Code', [], null) + '</div>' +
-      '<div class="sub" id="psCost"></div>' +
-      '<div class="sub" style="margin:12px 0 6px"><b>Lots on this pass</b> (optional — workers can scan them at the line)</div><div id="plBox"></div>' +
-      '</div>';
-  }
-  function wirePassSetup() {
-    var g = document.getElementById('psGroup');
-    wireCoatingCascade(g, document.getElementById('psSub'), document.getElementById('psItem'), document.getElementById('psChem'),
-      document.getElementById('psCost'), function (c) { return 'This coating adds ' + money(c) + ' per ticket.'; });
-    var cs = document.getElementById('psCanSize');
-    if (cs) {
-      canSizeOptions().forEach(function (v) { var o = document.createElement('option'); o.value = v; o.textContent = v; cs.appendChild(o); });
-      cs.onchange = function () { var gg = groupForCanSize(cs.value); if (gg && gg !== g.value) { g.value = gg; g.onchange(); } };
-    }
-    renderPassLines();
-    renderPassLots();
-  }
-  function renderPassLines() {
-    var box = document.getElementById('psLines');
-    if (!box) return;
-    box.innerHTML = LITHO_LINES.map(function (l) {
-      return '<button class="btn ' + (passPick.line === l ? '' : 'secondary') + '" data-plline="' + esc(l) + '" style="padding:12px 18px;font-size:16px">' + esc(l) + '</button>';
-    }).join('');
-    Array.prototype.forEach.call(box.querySelectorAll('[data-plline]'), function (b) {
-      b.onclick = function () { passPick.line = b.getAttribute('data-plline'); renderPassLines(); renderPassLots(); };
+  function chemNorm(s) { return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); }
+  // The coatings whose chem code (or name) has what was typed: "6256069" finds both epoxy phenolics.
+  function coatingsForCode(typed) {
+    var t = chemNorm(typed);
+    if (t.length < 2) return [];
+    return passCoatings().filter(function (c) {
+      return c.codes.some(function (code) { return code.split('/').some(function (part) { return chemNorm(part).indexOf(t) !== -1; }); }) ||
+        chemNorm(c.item).indexOf(t) !== -1;
     });
   }
-  function passCoating() {
-    var g = document.getElementById('psGroup'), sb = document.getElementById('psSub'), it = document.getElementById('psItem');
-    return { group: g ? g.value : '', sub: sb ? sb.value : '', item: it ? it.value : '' };
+  function noCodeCoatings() { return passCoatings().filter(function (c) { return !c.codes.length; }); }
+  // The coating picker (New pass, and the foreman's Change coating): type the chem code written on
+  // the ticket and tap the coating it finds. Coatings with no code are a short list to tap.
+  function coatPickHtml(pfx, code) {
+    return '<div class="field"><label>' + esc(L('Chem code (as written on the ticket)', 'Código químico (como está escrito en el ticket)')) + '</label>' +
+      '<input id="' + pfx + 'Code" value="' + esc(code || '') + '" autocomplete="off" autocapitalize="characters" spellcheck="false"></div>' +
+      '<div id="' + pfx + 'Hits"></div>';
   }
-
-  // The lots on a pass: scan or type each lot #. A lot in the app fills in its material; one that
-  // isn't asks for the material (typed, or picked from the list) and is added when it's saved.
-  // Lots already loaded on the line are offered as buttons.
-  function plKey(l) { return String(l.lot).toLowerCase() + '|' + String(l.product || '').toLowerCase(); }
-  function plPush(l) {
-    passPick.ask = null;
-    if (!passPick.lots.some(function (x) { return plKey(x) === plKey(l); })) passPick.lots.push(l);
-    renderPassLots();
-    var box = document.getElementById('plLot');
-    if (box && box.focus) box.focus();
-  }
-  // Every material line with this lot # (the ones still in use first).
-  function plMatches(lot) {
-    var all = ((mtData && mtData.materials) || []).filter(function (m) { return m.lot && String(m.lot).toLowerCase() === String(lot).trim().toLowerCase(); });
-    var live = all.filter(function (m) { return m.status !== 'Used'; });
-    return live.length ? live : all;
-  }
-  function plAddLot(raw) {
-    var lot = String(raw || '').trim();
-    if (!lot) return;
-    var use = plMatches(lot), prods = [];
-    use.forEach(function (m) { if (prods.indexOf(m.product) === -1) prods.push(m.product); });
-    if (prods.length === 1) { plPush({ lot: use[0].lot, product: prods[0], type: use[0].type }); return; }
-    passPick.ask = { lot: lot, prods: prods };
-    renderPassLots();
-  }
-  function renderPassLots() {
-    var box = document.getElementById('plBox');
-    if (!box || !passPick) return;
-    if (!mtData) {
-      box.innerHTML = '<div class="loading">Loading the materials&hellip;</div>';
-      mtLoad(function () { renderPassLots(); });
-      return;
-    }
-    var p = passPick, all = mtData.materials || [];
-    var picked = {};
-    p.lots.forEach(function (l) { picked[plKey(l)] = 1; });
-    var onLine = all.filter(function (m) { return m.status === 'Loaded' && m.lot && String(m.location).toLowerCase() === String(p.line).toLowerCase() && !picked[plKey(m)]; });
-    var html = p.lots.length
-      ? p.lots.map(function (l, i) {
-          return '<div class="queue-item" style="padding:8px 0"><div style="min-width:0"><span class="ticket-id" style="font-size:16px">' + esc(l.lot) + '</span> ' +
-            '<span class="sub">' + esc(l.product || '') + (l.isNew ? ' &middot; new' : '') + '</span></div>' +
-            '<button class="btn secondary" style="padding:6px 10px;font-size:13px" data-plrm="' + i + '">Remove</button></div>';
-        }).join('')
-      : '<div class="sub">No lots yet.</div>';
-    if (onLine.length) {
-      html += '<div class="sub" style="margin:12px 0 6px">On ' + esc(p.line) + ' now — tap to use:</div><div style="display:flex;gap:8px;flex-wrap:wrap">' +
-        onLine.map(function (m) { return '<button class="btn secondary" data-plon="' + esc(m.id) + '" style="padding:10px 12px">' + esc(m.lot) + ' &middot; ' + esc(m.product) + '</button>'; }).join('') + '</div>';
-    }
-    if (p.ask && p.ask.prods.length) {
-      html += '<div style="margin-top:12px;padding:12px;border:2px solid var(--accent);border-radius:10px"><div style="margin-bottom:8px">Lot <b>' + esc(p.ask.lot) + '</b> is on more than one material. Which one?</div>' +
-        p.ask.prods.map(function (pr, i) { return '<button class="btn secondary" data-plprod="' + i + '" style="margin:0 8px 8px 0">' + esc(pr) + '</button>'; }).join('') +
-        '<button class="btn secondary" id="plAskX" style="margin-bottom:8px">Cancel</button></div>';
-    } else if (p.ask) {
-      var names = mtItems().map(function (i) { return i.name; });
-      var types = ['Litho Coating', 'Litho Ink'].concat(mtTypes()).filter(function (t, i, a) { return a.indexOf(t) === i; });
-      html += '<div style="margin-top:12px;padding:12px;border:2px solid var(--accent);border-radius:10px">' +
-        '<div style="margin-bottom:8px">Lot <b>' + esc(p.ask.lot) + '</b> isn\'t in the app yet. What material is it?</div>' +
-        '<div class="row"><div class="field"><label>Material</label><input id="plMat" list="plMatList" placeholder="Pick or type the material" autocomplete="off"></div>' +
-        '<div class="field"><label>Type</label><input id="plType" list="plTypeList" value="Litho Coating" autocomplete="off"></div></div>' +
-        '<datalist id="plMatList">' + names.map(function (n) { return '<option value="' + esc(n) + '">'; }).join('') + '</datalist>' +
-        '<datalist id="plTypeList">' + types.map(function (t) { return '<option value="' + esc(t) + '">'; }).join('') + '</datalist>' +
-        '<button class="btn" id="plMatOk">Add lot</button> <button class="btn secondary" id="plAskX">Cancel</button></div>';
-    }
-    var lotNames = [];
-    all.forEach(function (m) { if (m.status !== 'Used' && m.lot && m.lot !== 'START' && lotNames.indexOf(m.lot) === -1) lotNames.push(m.lot); });
-    html += '<div class="field" style="margin:12px 0 0"><label>Scan or type a lot #</label><div style="display:flex;gap:8px">' +
-      '<input id="plLot" list="plLotList" autocomplete="off" style="flex:1"><button class="btn" id="plAdd">Add</button></div></div>' +
-      '<datalist id="plLotList">' + lotNames.map(function (n) { return '<option value="' + esc(n) + '">'; }).join('') + '</datalist>';
-    box.innerHTML = html;
-
-    Array.prototype.forEach.call(box.querySelectorAll('[data-plrm]'), function (b) {
-      b.onclick = function () { p.lots.splice(Number(b.getAttribute('data-plrm')), 1); renderPassLots(); };
-    });
-    Array.prototype.forEach.call(box.querySelectorAll('[data-plon]'), function (b) {
-      b.onclick = function () { var m = mtById(b.getAttribute('data-plon')); if (m) plPush({ lot: m.lot, product: m.product, type: m.type }); };
-    });
-    Array.prototype.forEach.call(box.querySelectorAll('[data-plprod]'), function (b) {
-      b.onclick = function () { var pr = p.ask.prods[Number(b.getAttribute('data-plprod'))]; plPush({ lot: p.ask.lot, product: pr }); };
-    });
-    var askX = document.getElementById('plAskX');
-    if (askX) askX.onclick = function () { p.ask = null; renderPassLots(); };
-    var matOk = document.getElementById('plMatOk');
-    if (matOk) {
-      var matIn = document.getElementById('plMat');
-      if (matIn && matIn.focus) matIn.focus();
-      matOk.onclick = function () {
-        var mat = matIn.value.trim();
-        if (!mat) { toast('Pick or type the material'); return; }
-        var item = mtItems().filter(function (i) { return i.name.toLowerCase() === mat.toLowerCase(); })[0];
-        var type = item ? item.type : (document.getElementById('plType').value.trim() || 'Litho Coating');
-        plPush({ lot: p.ask.lot, product: item ? item.name : mat, type: type, isNew: true });
-      };
-      matIn.onkeydown = function (e) { if (e.key === 'Enter') { e.preventDefault(); matOk.onclick(); } };
-    }
-    var lotIn = document.getElementById('plLot');
-    document.getElementById('plAdd').onclick = function () { var v = lotIn.value; lotIn.value = ''; plAddLot(v); };
-    lotIn.onkeydown = function (e) { if (e.key === 'Enter') { e.preventDefault(); document.getElementById('plAdd').onclick(); } };
-  }
-
-  // The job at the line: every pass with what's running now, one scan box for tickets and lot
-  // labels, the tickets in the running pass, and one button when the line changes over.
-  function renderPassJob() {
-    var view = document.getElementById('view');
-    var j = currentJob, passes = j.passes || [];
-    var cur = passCurrent(j) || { pass: 1, tickets: [], lots: [], line: LITHO_LINES[0] };
-    var next = passes[cur.pass] || null;
-    var last = passes[passes.length - 1];
-    var foreman = !lithoUser || lithoUser.manager;
-    var inCur = {};
-    (cur.tickets || []).forEach(function (t) { inCur[t.skidId] = 1; });
-    if (!mtData) mtLoad(function () {});   // so a scanned lot label is recognised
-
-    var html = '<div class="card"><div class="ticket-id">' + esc(j.description || '(untitled job)') + '</div>' +
-      '<div class="sub">Job ' + esc(j.jobId) + ' &middot; ' + esc(cur.line || '') + '</div>' +
-      '<div style="margin-top:8px">' + passes.map(function (p) {
-        var now = p.pass === cur.pass, done = p.pass < cur.pass;
-        return '<div style="padding:4px 0;' + (now ? 'font-weight:700' : 'color:var(--muted)') + '">' + (now ? '▶ ' : done ? '✓ ' : '○ ') +
-          'Pass ' + p.pass + ': ' + esc(p.item) + ' &middot; ' + (p.tickets || []).length + ' ticket(s)' + (now ? ' &middot; NOW' : (p.pass > cur.pass ? ' &middot; not started' : '')) + '</div>';
-      }).join('') + '</div>' +
-      '<div style="margin-top:10px;padding:12px;border:2px solid var(--accent);border-radius:10px">' +
-        '<div style="font-size:19px;font-weight:700">Now running: Pass ' + cur.pass + ' — ' + esc(cur.item) + (cur.sub ? ' <span class="sub">(' + esc(cur.sub) + ')</span>' : '') + '</div>' +
-        '<div style="margin-top:6px">🧪 ' + ((cur.lots || []).length ? esc(passLotText(cur.lots)) : '<span class="sub">No lots yet — scan the lot labels</span>') + '</div>' +
-        ((cur.changes || []).length > 1 ? '<div class="sub">Lots changed ' + ((cur.changes || []).length - 1) + ' time(s) this pass</div>' : '') +
-        (pjMode ? '' : '<button class="btn secondary" id="pjLots" style="margin-top:10px">🔄 Change lots</button>') +
-      '</div></div>';
-
-    if (pjMode === 'lots') {
-      html += '<div class="card"><h3 style="margin-top:0;font-size:15px">Lots for pass ' + cur.pass + '</h3>' +
-        '<div class="sub" style="margin-bottom:8px">Tickets you scan after saving get these lots. Tickets already scanned keep theirs.</div>' +
-        '<div id="plBox"></div>' +
-        '<button class="btn" id="pjLotsSave" style="width:100%;margin-top:12px">Save lots</button>' +
-        '<button class="btn secondary" id="pjX" style="width:100%;margin-top:8px">Cancel</button></div>';
-    } else if (pjMode === 'add') {
-      html += passSetupHtml(passes.length + 1, last && last.group) +
-        '<div class="card"><button class="btn" id="pjAddSave" style="width:100%;padding:14px">Add pass ' + (passes.length + 1) + '</button>' +
-        '<button class="btn secondary" id="pjX" style="width:100%;margin-top:8px">Cancel</button></div>';
-    } else {
-      var earlier = (j.tickets || []).filter(function (t) { return !inCur[t.skidId]; });
-      html += '<div class="card" id="jobPickedTicketCard" style="display:none"></div>';
-      html += '<div class="card"><h3 style="margin-top:0;font-size:15px">Scan for pass ' + cur.pass + '</h3>' +
-        operatorFieldHtml('jobTicketOperator', 'Your name (logged on each ticket you add)', lastOperator || (j.resumed ? '' : j.operator)) +
-        searchBarHtml('jobTicketSearch') +
-        '<div class="sub" style="margin-top:6px">Scan a ticket — or a lot label when you change a can or drum.</div>' +
-        '<div id="pjScanMsg"></div>' +
-        (cur.pass > 1 && earlier.length ? '<div class="sub" style="margin:12px 0 4px">On this job, not in pass ' + cur.pass + ' yet (' + earlier.length + '):</div><div id="pjEarlier"></div>' : '') +
-        '<div id="jobQueuePicker" style="margin-top:10px"></div></div>';
-      html += '<div class="card"><h3 style="margin-top:0;font-size:15px">Tickets in pass ' + cur.pass + ' (' + (cur.tickets || []).length + ')</h3>' +
-        ((cur.tickets || []).length
-          ? '<table><thead><tr><th>Ticket</th><th>Lots</th><th></th></tr></thead><tbody>' + cur.tickets.map(function (t) {
-              return '<tr><td>' + esc(t.ticket) + '</td><td class="sub">' + esc(t.lots || '—') + '</td>' +
-                '<td><button class="btn secondary" style="padding:4px 8px;font-size:12px" data-pjrm="' + esc(t.skidId) + '" data-pjpass="' + esc(t.passNumber) + '">Remove</button></td></tr>';
-            }).join('') + '</tbody></table>'
-          : '<div class="sub">None yet.</div>') + '</div>';
-      html += '<div class="card">' +
-        (next
-          ? '<button class="btn success" id="pjNext" style="width:100%;padding:16px;font-size:17px">▶ Line changed over — start Pass ' + next.pass + ': ' + esc(next.item) + '</button>'
-          : '<div class="sub">This is the last pass. When it\'s done, the job is approved in Review Jobs.</div>') +
-        '<div class="sub" style="margin:12px 0 8px">Everything scanned is saved. If the job isn\'t finished today, open it again from Open Jobs — it carries on from this pass.</div>' +
-        '<button class="btn secondary" id="finishJobBtn" style="width:100%">Done for now</button></div>';
-      if (foreman) html += '<div class="card"><h3 style="margin-top:0;font-size:15px">Foreman</h3>' +
-        '<button class="btn secondary" id="pjAdd" style="width:100%">+ Add a pass</button>' +
-        (passes.length > 1 && !(last.tickets || []).length ? '<button class="btn secondary" id="pjDrop" style="width:100%;margin-top:8px">Take off pass ' + last.pass + ' (' + esc(last.item) + ')</button>' : '') +
-        '</div>';
-    }
-    view.innerHTML = html;
-
-    function who() { var el = document.getElementById('jobTicketOperator'); return (el && el.value.trim()) || lastOperator || j.operator || ''; }
-    function reload(d) { currentJob = passJobFrom(d, j.resumed); renderPassJob(); }
-    function failed(title, btn, text) {
-      return function (err) { showModal({ title: title, message: err.message, confirmText: 'OK' }); if (btn) { btn.disabled = false; btn.textContent = text; } };
-    }
-    function saveLots(lots, btn, text) {
-      runMutation('setJobPassLots', [j.jobId, lots, who(), newOpId(), cur.pass],
-        function (d) { mtData = null; pjMode = ''; toast('Lots saved for pass ' + cur.pass); reload(d); }, failed('Could not save the lots', btn, text));
-    }
-    var lotsBtn = document.getElementById('pjLots');
-    if (lotsBtn) lotsBtn.onclick = function () { pjMode = 'lots'; passPick = passNew(cur.line, cur.lots); renderPassJob(); };
-    var x = document.getElementById('pjX');
-    if (x) x.onclick = function () { pjMode = ''; renderPassJob(); };
-
-    if (pjMode === 'lots') {
-      renderPassLots();
-      document.getElementById('pjLotsSave').onclick = function () {
-        if (!passLotsReady()) return;
-        this.disabled = true; this.textContent = 'Saving…';
-        saveLots(passPick.lots.slice(), this, 'Save lots');
-      };
-      return;
-    }
-    if (pjMode === 'add') {
-      ensureRateData(function () { wirePassSetup(); });
-      document.getElementById('pjAddSave').onclick = function () {
-        var c = passCoating();
-        if (!c.group || !c.item) { toast('Pick a size/group and coating item'); return; }
-        if (!passLotsReady()) return;
-        var btn = this; btn.disabled = true; btn.textContent = 'Adding…';
-        runMutation('addJobPass', [j.jobId, { group: c.group, sub: c.sub, item: c.item, lots: passPick.lots.slice() }, who(), newOpId()],
-          function (d) { mtData = null; pjMode = ''; toast('Pass ' + (passes.length + 1) + ' added'); reload(d); }, failed('Could not add the pass', btn, 'Add pass ' + (passes.length + 1)));
-      };
-      return;
-    }
-
-    var nextBtn = document.getElementById('pjNext');
-    if (nextBtn) nextBtn.onclick = function () {
-      var msg = 'Start pass ' + next.pass + ' (' + next.item + ')? Tickets scanned from now on go into pass ' + next.pass + '.' +
-        ((cur.tickets || []).length ? '' : ' Nothing was scanned in pass ' + cur.pass + '.');
-      showConfirm('Line changed over', msg, function () {
-        nextBtn.disabled = true;
-        runMutation('nextJobPass', [j.jobId, next.pass, who(), newOpId()], function (d) { toast('Pass ' + next.pass + ' started'); reload(d); },
-          failed('Could not start the pass', nextBtn, 'Start Pass ' + next.pass));
-      }, 'Start pass ' + next.pass);
+  function coatHitsHtml(code) {
+    var typed = String(code || '').trim(), hits = typed ? coatingsForCode(typed) : [];
+    var btn = function (c) {
+      return '<button class="btn secondary" data-coatpick="' + esc(c.item) + '" style="width:100%;text-align:left;margin-bottom:8px">' + esc(c.item) +
+        (c.chemCode ? ' <span class="sub">· ' + esc(c.chemCode) + '</span>' : '') + '</button>';
     };
-    var addBtn = document.getElementById('pjAdd');
-    if (addBtn) addBtn.onclick = function () { pjMode = 'add'; passPick = passNew(cur.line, []); renderPassJob(); };
-    var drop = document.getElementById('pjDrop');
-    if (drop) drop.onclick = function () {
-      showConfirm('Take off pass ' + last.pass, 'Take off pass ' + last.pass + ' (' + last.item + ')?', function () {
-        drop.disabled = true;
-        runMutation('dropJobPass', [j.jobId, last.pass, who(), newOpId()], function (d) { toast('Pass ' + last.pass + ' taken off'); reload(d); }, failed('Could not take off the pass', drop, 'Take off pass ' + last.pass));
-      }, 'Take off', 'warn');
-    };
-    document.getElementById('finishJobBtn').onclick = function () { document.getElementById('backBtn').click(); };
-    Array.prototype.forEach.call(document.querySelectorAll('[data-pjrm]'), function (b) {
-      b.onclick = function () {
-        var sk = b.getAttribute('data-pjrm'), pn = b.getAttribute('data-pjpass');
-        var t = cur.tickets.filter(function (q) { return q.skidId === sk; })[0] || {};
-        var other = passes.some(function (p) { return p !== cur && (p.tickets || []).some(function (q) { return q.skidId === sk; }); });
-        showConfirm('Remove ticket', other
-            ? 'Take ' + t.ticket + ' out of pass ' + cur.pass + '? Its other passes stay.'
-            : 'Take ' + t.ticket + ' off this job? It goes back to Current.', function () {
-          b.disabled = true;
-          var done = function () { google.script.run.withSuccessHandler(reload).withFailureHandler(failed('Could not reload the job')).getJobDetail(j.jobId); };
-          if (other) runMutation('removeTicketCoating', [sk, pn, who(), newOpId()], done, failed('Could not remove', b, 'Remove'));
-          else runMutation('removeTicketFromJob', [j.jobId, sk, who(), newOpId()], done, failed('Could not remove', b, 'Remove'));
-        }, 'Remove', 'secondary');
-      };
-    });
-
-    // Tickets from the job's other passes: one tap (or a scan + Enter) adds them to this pass.
-    var earlierBox = document.getElementById('pjEarlier');
-    var search = document.getElementById('jobTicketSearch');
-    var scanMsg = document.getElementById('pjScanMsg');
-    function earlierRows(term) {
-      term = String(term || '').trim().toLowerCase();
-      return (j.tickets || []).filter(function (t) { return !inCur[t.skidId] && (!term || String(t.ticket).toLowerCase().indexOf(term) !== -1); });
+    var html = '';
+    if (typed && hits.length) html += hits.map(btn).join('');
+    else if (typed) html += '<div class="sub" style="margin-bottom:8px">' + esc(L('No coating has the code "' + typed + '". Check it, or tap one below.', 'Ningún recubrimiento tiene el código "' + typed + '". Revíselo, o toque uno de abajo.')) + '</div>';
+    var noCode = noCodeCoatings();
+    if (noCode.length && !hits.length) {
+      html += '<div class="sub" style="margin:4px 0 8px">' + esc(L('No chem code on the ticket? Tap the coating:', '¿El ticket no tiene código químico? Toque el recubrimiento:')) + '</div>' + noCode.map(btn).join('');
     }
-    function addEarlier(sk, btn) {
-      var op = who();
-      if (!op) { toast('Enter your name first'); var el = document.getElementById('jobTicketOperator'); if (el) el.focus(); return; }
-      if (btn) { btn.disabled = true; btn.textContent = 'Adding…'; }
-      runMutation('jobAddTicket', [j.jobId, sk, '', false, '', op, newOpId(), '', ''],
-        function (r) { lastOperator = op; passAddedLocal(r); toast('Added ' + r.ticket + ' to pass ' + cur.pass); renderPassJob(); },
-        failed('Could not add', btn, 'Add'));
-    }
-    function renderEarlier(term) {
-      if (!earlierBox) return;
-      var rows = earlierRows(term);
-      earlierBox.innerHTML = rows.length ? rows.map(function (t) {
-        return '<div class="queue-item" style="padding:6px 0"><div style="min-width:0"><span class="ticket-id" style="font-size:15px">' + esc(t.ticket) + '</span> <span class="sub">' + esc(t.endUse || '') + '</span></div>' +
-          '<button class="btn" style="padding:8px 14px" data-pjadd="' + esc(t.skidId) + '">Add</button></div>';
-      }).join('') : '<div class="sub">No match on this job.</div>';
-      Array.prototype.forEach.call(earlierBox.querySelectorAll('[data-pjadd]'), function (b) {
-        b.onclick = function () { addEarlier(b.getAttribute('data-pjadd'), b); };
+    return html;
+  }
+  function wireCoatPick(pfx, onPick) {
+    var input = document.getElementById(pfx + 'Code'), hits = document.getElementById(pfx + 'Hits');
+    if (!input || !hits) return;
+    function draw() {
+      hits.innerHTML = coatHitsHtml(input.value);
+      Array.prototype.forEach.call(hits.querySelectorAll('[data-coatpick]'), function (b) {
+        b.onclick = function () {
+          var item = b.getAttribute('data-coatpick');
+          onPick(passCoatings().filter(function (c) { return c.item === item; })[0], input.value);
+        };
       });
     }
-    // A lot label scanned at the line: it replaces the running pass's lot of the same material.
-    function scanLot(code) {
-      var use = plMatches(code), prods = [];
-      use.forEach(function (m) { if (prods.indexOf(m.product) === -1) prods.push(m.product); });
-      if (prods.length !== 1) { pjMode = 'lots'; passPick = passNew(cur.line, cur.lots); renderPassJob(); plAddLot(code); return; }
-      var lot = { lot: use[0].lot, product: prods[0], type: use[0].type };
-      if ((cur.lots || []).some(function (l) { return plKey(l) === plKey(lot); })) { toast('Lot ' + lot.lot + ' is already on pass ' + cur.pass); return; }
-      var swap = (cur.lots || []).filter(function (l) { return String(l.product).toLowerCase() === String(lot.product).toLowerCase(); });
-      var keep = (cur.lots || []).filter(function (l) { return swap.indexOf(l) === -1; });
-      showConfirm('Material lot', 'Use lot ' + lot.lot + ' (' + lot.product + ') on pass ' + cur.pass + ' from now on?' +
-          (swap.length ? ' It replaces lot ' + swap.map(function (l) { return l.lot; }).join(', ') + '.' : ''), function () {
-        saveLots(keep.map(function (l) { return { lot: l.lot, product: l.product, type: l.type }; }).concat([lot]), null, '');
-      }, 'Use this lot');
-    }
-    function onScan(code) {
-      code = String(code || '').trim();
-      if (!code) return;
-      var lc = code.toLowerCase();
-      if (scanMsg) scanMsg.innerHTML = '';
-      var mine = (cur.tickets || []).filter(function (t) { return String(t.ticket).toLowerCase() === lc; })[0];
-      if (mine) { toast(mine.ticket + ' is already in pass ' + cur.pass); search.value = ''; return; }
-      var rows = earlierRows(code);
-      var exact = rows.filter(function (t) { return String(t.ticket).toLowerCase() === lc; });
-      if (exact.length === 1 || (earlierBox && rows.length === 1)) { search.value = ''; addEarlier((exact[0] || rows[0]).skidId, null); return; }
-      var cq = queueCache.filter(function (q) { return String(q.ticket).toLowerCase() === lc; });
-      if (cq.length === 1) { renderPickedTicketCard(cq[0].skidId, cq[0]); return; }
-      if (plMatches(code).length) { search.value = ''; scanLot(code); return; }
-      if (scanMsg) {
-        scanMsg.innerHTML = '<div style="margin-top:8px;padding:10px;border:1px solid var(--line);border-radius:10px">' +
-          '<b>' + esc(code) + '</b> isn\'t a ticket or a lot in the app. <button class="btn secondary" id="pjNewLot" style="margin-top:6px">It\'s a material lot — add it</button></div>';
-        document.getElementById('pjNewLot').onclick = function () { pjMode = 'lots'; passPick = passNew(cur.line, cur.lots); renderPassJob(); plAddLot(code); };
-      }
-    }
-    renderEarlier('');
-    search.placeholder = 'Scan a ticket or lot label…';
-    search.oninput = function () { if (scanMsg) scanMsg.innerHTML = ''; renderEarlier(search.value); renderJobQueuePicker(search.value); };
-    search.onkeydown = function (e) { if (e.key === 'Enter') { e.preventDefault(); onScan(search.value); } };
-    if (search.focus) search.focus();
-    if (!queueCache.length) fetchTickets(function () { renderJobQueuePicker(''); });
-    else renderJobQueuePicker('');
-  }
-  // A ticket just added: put it on the running pass (and the job) without reading the job again.
-  function passAddedLocal(r) {
-    var j = currentJob, cur = passCurrent(j);
-    if (!cur || !r) return;
-    var sk = r.skidId;
-    if (!cur.tickets.some(function (t) { return t.skidId === sk; })) cur.tickets.push({ skidId: sk, ticket: r.ticket, lots: r.lots || passLotText(cur.lots), passNumber: r.detail && r.detail.coatings && r.detail.coatings.length ? r.detail.coatings[r.detail.coatings.length - 1].passNumber : '' });
-    if (!j.tickets.some(function (t) { return t.skidId === sk; })) j.tickets.push({ skidId: sk, ticket: r.ticket });
+    input.addEventListener('input', draw);
+    draw();
   }
 
-  function renderJobCoatingList() {
-    var container = document.getElementById('jobCoatingList');
-    if (!container) return;
-    if (!jobCoatings.length) { container.innerHTML = 'No coatings added yet.'; return; }
-    var html = '';
-    jobCoatings.forEach(function (c, i) {
-      html += '<div class="queue-item" style="padding:6px 0">' +
-        '<div style="min-width:0"><span class="ticket-id" style="font-size:14px">' + esc(c.item) + '</span> ' +
-        '<span class="sub">' + esc(c.group) + (c.sub ? ' / ' + esc(c.sub) : '') + '</span></div>' +
-        '<button class="btn secondary" style="padding:6px 10px;font-size:13px" data-remove-coat="' + i + '">Remove</button>' +
-        '</div>';
-    });
-    container.innerHTML = html;
-    Array.prototype.forEach.call(container.querySelectorAll('[data-remove-coat]'), function (btn) {
-      btn.onclick = function () {
-        jobCoatings.splice(Number(btn.getAttribute('data-remove-coat')), 1);
-        renderJobCoatingList();
-      };
+  // ---- The line screen ----
+  function openLithoLine() {
+    if (!lithoUser) { openLithoLogin(); return; }
+    state.view = 'lithoLine'; state.skid = null;
+    nextViewToken();
+    showTabbar(false); showBack(true); setDept(L('Litho Line', 'Línea de Litho'));
+    llMode = ''; llNew = null; llBusy = false;
+    if (LITHO_LINES.indexOf(lithoLineSaved()) === -1) { renderLinePick(); return; }
+    loadLithoLine();
+  }
+  function renderLinePick() {
+    nextViewToken();
+    var cur = lithoLineSaved();
+    document.getElementById('view').innerHTML = lithoGreetingHtml() +
+      '<div class="card"><h3 style="margin-top:0">' + esc(L('Which line is this iPad on?', '¿En qué línea está este iPad?')) + '</h3>' +
+        '<div class="sub">' + esc(L('It remembers. You can change it later.', 'Se acuerda. Lo puede cambiar después.')) + '</div></div>' +
+      LITHO_LINES.map(function (l) {
+        return '<button class="btn' + (l === cur ? '' : ' secondary') + '" data-llline="' + esc(l) + '" style="' + BIG_BTN + '">' + esc(l) + '</button>';
+      }).join('');
+    wireLithoGreeting();
+    Array.prototype.forEach.call(document.querySelectorAll('[data-llline]'), function (b) {
+      b.onclick = function () { saveLithoLine(b.getAttribute('data-llline')); loadLithoLine(); };
     });
   }
-
-  // Step 2: add tickets to the job one at a time, entering sheets run for each.
-  function renderCreateJobAddTickets() {
-    if (currentJob && currentJob.passMode) { renderPassJob(); return; }
+  function loadLithoLine() {
+    var tok = nextViewToken();
     var view = document.getElementById('view');
-    var html = '';
-
-    // Workers only add tickets here: they see the job's coatings but can't change the recipe
-    // (adding a coating re-coats every ticket already on the job — a manager's call).
-    var canEditRecipe = !lithoUser || lithoUser.manager;
-    var recipeItems = currentJob.coatings.map(function (c) {
-      return '<li><strong>' + esc(c.item) + '</strong>' +
-        '<span class="sub"> &middot; ' + esc(c.group || '') + (c.sub ? ' ' + esc(c.sub) : '') + '</span></li>';
-    }).join('');
-    html += '<div class="card">' +
-      '<div class="ticket-id">' + esc(currentJob.description || '(untitled job)') + '</div>' +
-      '<div class="sub" style="margin-bottom:10px">Job ' + esc(currentJob.jobId) + '</div>' +
-      '<h4 style="margin:0 0 4px;font-size:13px;color:var(--muted)">Coatings on this job (' + currentJob.coatings.length + ')</h4>' +
-      '<ul id="jobCoatingsList" style="margin:0;padding-left:20px;line-height:1.7">' + (recipeItems || '<li class="sub">None</li>') + '</ul>' +
-      '<div class="sub" style="margin-top:8px">Every ticket you add gets all of these coatings.</div>' +
-      '</div>';
-
-    // What's already on the job comes first, then the recipe editor, then the ticket picker —
-    // so when you reopen a job you see its current state before adding more.
-    html += '<div class="card">' +
-      '<h4 style="margin-bottom:6px;font-size:13px;color:var(--muted)">Tickets added to this job so far (<span id="jobAddedCount">0</span>)</h4>' +
-      '<div id="jobAddedList" class="sub">None yet.</div>' +
-      '</div>';
-
-    // Add another coating to the job's recipe (applies to tickets already on it). Same control as
-    // the Review Jobs view, so a resumed job can grow its recipe without going through Review.
-    if (canEditRecipe) html += '<div class="card"><h3 style="margin-top:0;font-size:15px">Add a coating to this job</h3>' +
-      '<div class="sub" style="margin-bottom:8px">Applies to every ticket already on the job.</div>' +
-      '<div class="row">' +
-        selectField('jobAddCoatGroup', 'Size / Group', rateGroups(), null) +
-        selectField('jobAddCoatSub', '#OUT', [], null) +
-        selectField('jobAddCoatItem', 'Coating Item', [], null) +
-        selectField('jobAddCoatChem', 'Chem Code', [], null) +
-      '</div>' +
-      operatorFieldHtml('jobAddCoatOperator') +
-      '<div id="jobAddCoatPreview" class="sub" style="margin:6px 0"></div>' +
-      '<button class="btn secondary" id="jobAddCoatBtn">Add Coating</button>' +
-      '</div>';
-
-    html += '<div class="card" id="jobPickedTicketCard" style="display:none"></div>';
-
-    html += '<div class="card">' +
-      '<h3 style="margin-top:0;font-size:15px">Add a ticket</h3>' +
-      operatorFieldHtml('jobTicketOperator', 'Your name (logged on each ticket you add)', lastOperator || (currentJob.resumed ? '' : currentJob.operator)) +
-      searchBarHtml('jobTicketSearch') +
-      '<div id="jobQueuePicker" style="margin-top:10px"></div>' +
-      '</div>';
-
-    html += '<div class="card">' +
-      (canEditRecipe
-        ? '<div class="sub" style="margin-bottom:10px">Tickets you add are logged as <strong>Pending</strong>. Review and approve the job in <strong>Review Jobs</strong> to send them all to WIP.</div>' +
-          '<button class="btn secondary" id="finishJobBtn" style="width:100%">Done — Back to Tickets</button>'
-        : '<div class="sub" style="margin-bottom:10px">Tickets you add are logged as <strong>Pending</strong> until a manager approves the job.</div>' +
-          '<button class="btn secondary" id="finishJobBtn" style="width:100%">Done</button>') +
-      '</div>';
-
-    view.innerHTML = html;
-
-    var jobTicketSearch = document.getElementById('jobTicketSearch');
-    jobTicketSearch.oninput = function () { renderJobQueuePicker(jobTicketSearch.value); };
-    // Land the cursor on the ticket-number field so you can start typing right away — this
-    // screen re-renders after each add, so the cursor returns here for the next ticket too.
-    if (jobTicketSearch.focus) jobTicketSearch.focus();
-    if (!queueCache.length) {
-      fetchTickets(function () { renderJobQueuePicker(''); });
+    view.innerHTML = '<div class="loading">' + esc(L('Loading the line…', 'Cargando la línea…')) + '</div>';
+    ensureAllCache(function () {});   // the ticket list the scans are looked up in
+    google.script.run.withSuccessHandler(function (res) {
+      if (tok !== viewToken) return;
+      ensureRateData(function () {
+        if (tok !== viewToken) return;
+        llData = res || { line: lithoLineSaved(), pass: null, customers: [] };
+        renderLithoLine();
+        if (llPending) {   // a ticket just added on the spot goes straight into the pass
+          var t = llPending; llPending = null;
+          if (!llData.pass) toast(L('Start a pass first, then scan ticket ' + t.ticket, 'Empiece un pase primero, luego escanee el ticket ' + t.ticket));
+          else if (t.skidId) llScanTicket(t);
+          else ensureAllCache(function () {   // it was already in the app: find it by its number
+            if (tok !== viewToken) return;
+            var ex = llExact(t.ticket);
+            if (ex.length === 1) { llScanTicket(ex[0]); return; }
+            var i = document.getElementById('llScan');
+            if (i) { i.value = t.ticket; llShowHits(t.ticket); }
+          });
+        }
+      });
+    }).withFailureHandler(function (err) {
+      if (tok !== viewToken) return;
+      view.innerHTML = '<div class="card empty">' + esc(passErrText(err)) +
+        '<div style="margin-top:12px"><button class="btn" id="llRetry">' + esc(L('Try again', 'Intentar otra vez')) + '</button></div></div>';
+      document.getElementById('llRetry').onclick = loadLithoLine;
+    }).getLithoLine(lithoLineSaved());
+  }
+  function renderLithoLine() {
+    var view = document.getElementById('view');
+    var d = llData || {}, p = d.pass;
+    var html = lithoGreetingHtml() +
+      '<div class="searchrow" style="justify-content:space-between;align-items:center">' +
+        '<div style="font-size:19px;font-weight:700">' + esc(d.line || '') + '</div>' +
+        '<button class="btn secondary" id="llLineChange" style="padding:8px 14px;font-size:14px">' + esc(L('Change line', 'Cambiar línea')) + '</button></div>';
+    if (llMode === 'new') html += llNewFormHtml();
+    else if (!p) {
+      html += '<div class="card empty">' + esc(L('No pass is running on this line. Start one to scan tickets.', 'No hay un pase corriendo en esta línea. Empiece uno para escanear tickets.')) + '</div>' +
+        '<button class="btn" id="llNewBtn" style="' + BIG_BTN + '">+ ' + esc(L('New pass', 'Nuevo pase')) + '</button>';
     } else {
-      renderJobQueuePicker('');
+      html += '<div class="card" style="border-left:5px solid var(--accent)">' +
+          '<div class="sub">' + esc(L('Running now', 'Corriendo ahora')) + ' · ' + esc(p.passId) + '</div>' +
+          '<div class="ticket-id" style="font-size:21px">' + esc(p.item) + (p.chemCode ? ' <span class="sub" style="font-weight:400">· ' + esc(p.chemCode) + '</span>' : '') + '</div>' +
+          '<div style="font-size:17px;margin-top:4px">' + esc(L('Customer', 'Cliente')) + ': <strong>' + esc(p.customer) + '</strong></div>' +
+          '<div class="sub" style="margin-top:4px">' + esc(L('Started', 'Empezó')) + ' ' + esc(String(p.createdAt).slice(0, 16)) + (p.createdBy ? ' · ' + esc(p.createdBy) : '') + '</div>' +
+          '<button class="btn secondary" id="llNewBtn" style="width:100%;margin-top:12px">+ ' + esc(L('New pass (a different coating or customer)', 'Nuevo pase (otro recubrimiento o cliente)')) + '</button>' +
+        '</div>' +
+        '<div class="card">' +
+          '<div class="field" style="margin:0"><label>' + esc(L('Scan or type a ticket', 'Escanee o escriba un ticket')) + '</label>' +
+            '<input id="llScan" data-scan autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="' + esc(L('Ticket number', 'Número de ticket')) + '"></div>' +
+          '<div id="llStatus" class="sub" style="margin-top:6px"></div>' +
+          '<div id="llHits" style="margin-top:6px"></div>' +
+        '</div>' +
+        '<div class="card"><h3 style="margin-top:0;font-size:15px">' + esc(L('Tickets in this pass', 'Tickets en este pase')) + ' (<span id="llCount">' + p.tickets.length + '</span>)</h3>' +
+          '<div id="llTickets">' + llTicketsHtml(p) + '</div></div>';
     }
-
-    renderJobAddedList();
-
-    // Add-coating cascade + button (grows the job's recipe from this screen).
-    var acGroup = document.getElementById('jobAddCoatGroup'), acSub = document.getElementById('jobAddCoatSub'),
-        acItem = document.getElementById('jobAddCoatItem'), acChem = document.getElementById('jobAddCoatChem'),
-        acCost = document.getElementById('jobAddCoatPreview');
-    if (acGroup) wireCoatingCascade(acGroup, acSub, acItem, acChem, acCost, function (c) { return 'Adds ' + money(c) + ' per ticket.'; });
-    if (acGroup) document.getElementById('jobAddCoatBtn').onclick = function () {
-      var operator = document.getElementById('jobAddCoatOperator').value.trim();
-      if (!acGroup.value || !acItem.value) { toast('Pick a group and coating item'); return; }
-      if (!operator) { toast('Enter an operator name'); return; }
-      var btn = document.getElementById('jobAddCoatBtn'); btn.disabled = true;
-      runMutation('addCoatingToJob', [currentJob.jobId, { group: acGroup.value, sub: acSub.value, item: acItem.value }, operator, newOpId()],
-        function () {
-          currentJob.coatings.push({ group: acGroup.value, sub: acSub.value, item: acItem.value });
-          toast('Coating added to job');
-          renderCreateJobAddTickets();   // refresh the recipe line and reset the picker
-        },
-        function (err) { showModal({ title: 'Could not add coating', message: err.message, confirmText: 'OK' }); btn.disabled = false; });
-    };
-
-    document.getElementById('finishJobBtn').onclick = function () {
-      document.getElementById('backBtn').click();
-    };
+    view.innerHTML = html;
+    wireLithoGreeting();
+    document.getElementById('llLineChange').onclick = renderLinePick;
+    var nb = document.getElementById('llNewBtn');
+    if (nb) nb.onclick = function () { llMode = 'new'; llNew = { code: '', coat: null, customer: '' }; renderLithoLine(); var c = document.getElementById('llNewCode'); if (c) c.focus(); };
+    if (llMode === 'new') wireLlNew();
+    else if (p) { wireLlTickets(); wireLlScan(); }
+  }
+  function llTicketsHtml(p) {
+    if (!p.tickets.length) return '<div class="sub">' + esc(L('None yet. Scan the first ticket.', 'Ninguno todavía. Escanee el primer ticket.')) + '</div>';
+    return p.tickets.map(function (t) {
+      var tested = t.testedBw !== '' && t.testedBw != null ? t.testedBw : '—';
+      return '<div class="queue-item">' +
+        '<div style="min-width:0"><div class="ticket-id">' + esc(t.ticket) + ' <span class="sub" style="font-weight:400">' + esc(t.endUse || '') + '</span></div>' +
+          '<div class="sub">' + esc(L('Tested BW', 'BW probado')) + ' ' + esc(tested) + (t.at ? ' · ' + esc(String(t.at).slice(11, 16)) : '') + '</div></div>' +
+        '<button class="btn secondary" data-llundo="' + esc(t.skidId) + '" style="padding:8px 14px;font-size:14px">' + esc(L('Undo', 'Deshacer')) + '</button>' +
+      '</div>';
+    }).join('');
+  }
+  function wireLlTickets() {
+    Array.prototype.forEach.call(document.querySelectorAll('[data-llundo]'), function (b) {
+      b.onclick = function () { llUndo(b.getAttribute('data-llundo')); };
+    });
+  }
+  function redrawLlTickets() {
+    var p = llData && llData.pass, box = document.getElementById('llTickets'), n = document.getElementById('llCount');
+    if (!p || !box) return;
+    box.innerHTML = llTicketsHtml(p);
+    if (n) n.textContent = p.tickets.length;
+    wireLlTickets();
+  }
+  function llFocus() { var i = document.getElementById('llScan'); if (i && state.view === 'lithoLine') i.focus(); }
+  function llStatus(msg) { var s = document.getElementById('llStatus'); if (s) s.textContent = msg || ''; }
+  function llClearScan() {
+    var i = document.getElementById('llScan'); if (i) i.value = '';
+    var h = document.getElementById('llHits'); if (h) h.innerHTML = '';
   }
 
-  function renderJobQueuePicker(searchTerm) {
-    var container = document.getElementById('jobQueuePicker');
-    if (!container) return;
-    var term = (searchTerm || '').trim().toLowerCase();
-    // Workers don't browse the ticket list — they scan or type the ticket they have in hand.
-    if (!term && lithoUser && !lithoUser.manager) { container.innerHTML = '<div class="sub">Scan or type a ticket number.</div>'; return; }
-    var rows = term ? queueCache.filter(function (q) { return String(q.ticket).toLowerCase().indexOf(term) !== -1; }) : queueCache.slice(0, 15);
-
-    if (!rows.length) {
-      var checking = recheckOnMiss(term, function () { var i = document.getElementById('jobTicketSearch'); if (i) renderJobQueuePicker(i.value); });
-      container.innerHTML = '<div class="sub">No matches.' + (checking ? CHECKING_HTML : '') + '</div>'; return;
-    }
-    var html = '';
-    rows.forEach(function (q) {
-      html += '<div class="queue-item" data-ticket="' + esc(q.ticket) + '" style="padding:6px 0">' +
-        '<div style="min-width:0"><span class="ticket-id" style="font-size:14px">' + esc(q.ticket) + '</span> ' +
-        '<span class="sub">' + esc(q.endUse) + ' &middot; ' + esc(q.qty || 0) + ' sheets</span>' +
-        '<div class="specs"><span><b>BW</b> ' + esc(q.bw) + '</span><span><b>Type</b> ' + esc(q.type) +
-        '</span><span><b>Temper</b> ' + esc(q.temper) + '</span></div></div>' +
-        '<button class="btn secondary" style="padding:6px 10px;font-size:13px" data-pick="' + esc(q.skidId) + '">Select</button>' +
-      '</div>';
+  // ---- New pass ----
+  function llNewFormHtml() {
+    var n = llNew, d = llData || {};
+    var custs = (d.customers || []).slice(0, 8);
+    return '<div class="card"><h3 style="margin-top:0">' + esc(L('New pass on ' + d.line, 'Nuevo pase en ' + d.line)) + '</h3>' +
+      (d.pass ? '<div class="sub" style="margin-bottom:10px">' + esc(L('Starting it ends the pass running now (' + d.pass.item + ' for ' + d.pass.customer + ').',
+        'Al empezarlo se termina el pase que corre ahora (' + d.pass.item + ' para ' + d.pass.customer + ').')) + '</div>' : '') +
+      '<h3 style="font-size:16px;margin:8px 0 6px">1. ' + esc(L('Coating', 'Recubrimiento')) + '</h3>' +
+      (n.coat
+        ? '<div class="queue-item"><div style="min-width:0"><div class="ticket-id">✓ ' + esc(n.coat.item) + '</div>' +
+            (n.coat.chemCode ? '<div class="sub">' + esc(n.coat.chemCode) + '</div>' : '') + '</div>' +
+            '<button class="btn secondary" id="llCoatChange" style="padding:8px 14px;font-size:14px">' + esc(L('Change', 'Cambiar')) + '</button></div>'
+        : coatPickHtml('llNew', n.code)) +
+      '<h3 style="font-size:16px;margin:16px 0 6px">2. ' + esc(L('Customer', 'Cliente')) + '</h3>' +
+      (custs.length ? '<div class="sub" style="margin-bottom:6px">' + esc(L('Tap a recent one, or type a new one.', 'Toque uno reciente, o escriba uno nuevo.')) + '</div>' +
+        '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px">' + custs.map(function (c) {
+          return '<button class="btn' + (cleanCustomer(n.customer).toLowerCase() === c.toLowerCase() ? '' : ' secondary') + '" data-llcust="' + esc(c) + '">' + esc(c) + '</button>';
+        }).join('') + '</div>' : '') +
+      '<div class="field"><label>' + esc(L('Customer', 'Cliente')) + '</label>' +
+        '<input id="llCust" list="llCustList" autocomplete="off" value="' + esc(n.customer || '') + '" placeholder="' + esc(L('Customer name (not G/P)', 'Nombre del cliente (no G/P)')) + '">' +
+        '<datalist id="llCustList">' + (d.customers || []).map(function (c) { return '<option value="' + esc(c) + '">'; }).join('') + '</datalist></div>' +
+      '<div class="row" style="margin-top:12px">' +
+        '<button class="btn secondary" id="llNewCancel" style="flex:1">' + esc(L('Cancel', 'Cancelar')) + '</button>' +
+        '<button class="btn success" id="llNewStart" style="flex:2">' + esc(L('Start pass', 'Empezar pase')) + '</button>' +
+      '</div></div>';
+  }
+  function wireLlNew() {
+    var n = llNew;
+    var cust = document.getElementById('llCust');
+    if (cust) cust.oninput = function () { n.customer = cust.value; };
+    Array.prototype.forEach.call(document.querySelectorAll('[data-llcust]'), function (b) {
+      b.onclick = function () { n.customer = b.getAttribute('data-llcust'); renderLithoLine(); };
     });
-    container.innerHTML = html;
-    Array.prototype.forEach.call(container.querySelectorAll('[data-pick]'), function (btn) {
-      btn.onclick = function () {
-        var sk = btn.getAttribute('data-pick');
-        var entry = queueCache.filter(function (q) { return q.skidId === sk; })[0];
-        renderPickedTicketCard(sk, entry);
+    var ch = document.getElementById('llCoatChange');
+    if (ch) ch.onclick = function () { n.coat = null; renderLithoLine(); var i = document.getElementById('llNewCode'); if (i) i.focus(); };
+    var code = document.getElementById('llNewCode');
+    if (code) code.addEventListener('input', function () { n.code = code.value; });
+    wireCoatPick('llNew', function (c, typed) {
+      if (!c) return;
+      n.coat = { item: c.item, chemCode: c.chemCode }; n.code = typed;
+      renderLithoLine();
+    });
+    document.getElementById('llNewCancel').onclick = function () { llMode = ''; llNew = null; renderLithoLine(); };
+    document.getElementById('llNewStart').onclick = function () { llStartPass(this); };
+  }
+  function llStartPass(btn) {
+    var n = llNew;
+    if (!n.coat) { toast(L('Pick the coating first', 'Escoja el recubrimiento primero')); return; }
+    var c = cleanCustomer(n.customer), bad = customerProblem(c);
+    if (bad) { toast(bad); var i = document.getElementById('llCust'); if (i) i.focus(); return; }
+    btn.disabled = true; btn.textContent = L('Starting…', 'Empezando…');
+    runMutation('createLithoPass', [llData.line, { item: n.coat.item, chemCode: n.coat.chemCode }, c, lithoName(), newOpId()],
+      function (res) {
+        if (state.view !== 'lithoLine') return;
+        llMode = ''; llNew = null;
+        if (res && res.line) llData = res;
+        renderLithoLine();
+        toast(L('Pass started — scan the tickets', 'Pase empezado — escanee los tickets'));
+      },
+      function (err) {
+        btn.disabled = false; btn.textContent = L('Start pass', 'Empezar pase');
+        passErrModal(L('Could not start the pass', 'No se pudo empezar el pase'), err);
+      });
+  }
+
+  // ---- Scanning ----
+  // Matches come from the ticket list (Current, WIP and Pending: a ticket coated before can get
+  // another coat). Enter on an exact ticket number adds it; a number the app doesn't have can be
+  // added on the spot and then goes into the pass.
+  function llCandidates(term) {
+    var t = scanTerm(term).toLowerCase();
+    if (!t) return [];
+    return allCache.filter(function (x) {
+      if (['Current', 'WIP', 'Pending'].indexOf(x.status) === -1 || x.cutType) return false;
+      return String(x.ticket).toLowerCase().indexOf(t) !== -1 || String(x.skidId).toLowerCase() === t;
+    });
+  }
+  function llExact(term) {
+    var t = scanTerm(term).toLowerCase();
+    return llCandidates(t).filter(function (x) { return String(x.ticket).toLowerCase() === t || String(x.skidId).toLowerCase() === t; });
+  }
+  function llShowHits(term, checking) {
+    var box = document.getElementById('llHits');
+    if (!box) return;
+    var t = scanTerm(term);
+    if (!t) { box.innerHTML = ''; return; }
+    var rows = llCandidates(t).slice(0, 8);
+    if (!rows.length) {
+      if (!checking) checking = recheckOnMiss(t, function () { var i = document.getElementById('llScan'); if (i) llShowHits(i.value); });
+      box.innerHTML = '<div class="sub">' + esc(L('No ticket "' + t + '" in the app.', 'No hay ticket "' + t + '" en la app.')) + (checking ? CHECKING_HTML : '') + '</div>' +
+        (checking ? '' : '<button class="btn" id="llAddNew" style="width:100%;margin-top:8px">+ ' + esc(L('Add ticket ' + t + ' now', 'Agregar el ticket ' + t + ' ahora')) + '</button>');
+      var add = document.getElementById('llAddNew');
+      if (add) add.onclick = function () { llAddOnTheSpot(t); };
+      return;
+    }
+    box.innerHTML = rows.map(function (x) {
+      return '<div class="queue-item" data-llpick="' + esc(x.skidId) + '" style="cursor:pointer"><div style="min-width:0"><div class="ticket-id">' + esc(x.ticket) + '</div>' +
+        '<div class="sub">' + esc(x.endUse || '') + (x.customer ? ' · ' + esc(x.customer) : '') + '</div></div>' +
+        '<div style="white-space:nowrap"><span class="badge ' + badgeClassFor(x.status) + '">' + esc(x.status) + '</span> <span class="sub" style="color:var(--accent);font-weight:600">' + esc(L('Add', 'Agregar')) + ' &rsaquo;</span></div></div>';
+    }).join('');
+    Array.prototype.forEach.call(box.querySelectorAll('[data-llpick]'), function (el) {
+      el.onclick = function () {
+        var sk = el.getAttribute('data-llpick');
+        var x = allCache.filter(function (q) { return q.skidId === sk; })[0];
+        if (x) llScanTicket(x);
       };
     });
   }
-
-  // Tested BW: the basis weight measured on the floor for this skid (the ticket's BW is nominal).
-  // Optional; saved to the skid's own 'Tested BW' column (the ticket's BW is never changed) when the
-  // ticket is added to a job. The example is the ticket's BW less 3 (tested usually comes in ~3 under).
-  function testedBwExample(entry) {
-    var n = parseFloat(String(entry && entry.bw != null ? entry.bw : '').replace(/[^\d.]/g, ''));
-    return n > 3 ? String(Math.round((n - 3) * 100) / 100) : '75.2';
+  function wireLlScan() {
+    var input = document.getElementById('llScan');
+    if (!input) return;
+    input.oninput = function () { llShowHits(input.value); };
+    input.onkeydown = function (e) { if (e.key === 'Enter') { e.preventDefault(); llEnter(input.value); } };
+    llFocus();
   }
-  function testedBwFieldHtml(id, entry) {
-    return '<div class="field"><label>Tested BW (optional' + (entry && entry.bw ? ' — ticket says ' + esc(entry.bw) : '') + ')</label>' +
-      '<input type="number" inputmode="decimal" step="0.01" min="0" id="' + id + '" placeholder="e.g. ' + esc(testedBwExample(entry)) + '" value="' + esc(entry && entry.testedBw ? entry.testedBw : '') + '"></div>';
+  function llEnter(term) {
+    var t = scanTerm(term);
+    if (!t) return;
+    var ex = llExact(t);
+    if (ex.length === 1) { llScanTicket(ex[0]); return; }
+    if (ex.length > 1) { llShowHits(t); toast(L('More than one ticket matches — tap the right one', 'Más de un ticket coincide — toque el correcto')); return; }
+    // Not in the list: reload it once (it may have been added on another iPad), then try again.
+    var checking = recheckOnMiss(t, function () {
+      var again = llExact(t);
+      if (again.length === 1) llScanTicket(again[0]); else llShowHits(t);
+    }, true);
+    llShowHits(t, checking);
   }
-  // Returns '' (left blank), the cleaned number as a string, or null if it isn't a valid number.
-  function readTestedBw(id) {
-    var el = document.getElementById(id);
-    var v = el ? String(el.value || '').replace(/[,\s]/g, '') : '';
-    if (v === '') return '';
-    return (isFinite(Number(v)) && Number(v) > 0) ? v : null;
-  }
-
-  // An older Worker ignores the Tested BW without saying so; it only confirms it when saved.
-  function warnIfTestedBwDropped(sent, result) {
-    if (sent && !(result && result.testedBw != null && result.testedBw !== ''))
-      showModal({ title: 'Tested BW not saved', message: 'The ticket was added, but the server didn’t save the Tested BW (' + sent + '). The server needs its latest update — enter it in the Database tab for now.', confirmText: 'OK' });
-  }
-
-  function renderPickedTicketCard(skidId, entry) {
-    var card = document.getElementById('jobPickedTicketCard');
-    var origQty = entry ? Number(entry.qty) || 0 : 0;
-    var origWeight = entry ? Number(entry.weight) || 0 : 0;
-    var weightPerSheet = origQty > 0 ? (origWeight / origQty) : 0;
-
-    card.style.display = 'block';
-    var specsHtml = entry ? ('<div class="specs" style="margin-bottom:10px">' +
-      '<span><b>BW</b> ' + esc(entry.bw) + '</span><span><b>Type</b> ' + esc(entry.type) + '</span>' +
-      '<span><b>Temper</b> ' + esc(entry.temper) + '</span><span><b>L</b> ' + esc(entry.length) + '</span>' +
-      '<span><b>W</b> ' + esc(entry.width) + '</span><span><b>End Use</b> ' + esc(entry.endUse) + '</span></div>') : '';
-    card.innerHTML =
-      '<div class="ticket-id">' + esc(entry ? entry.ticket : skidId) + '</div>' +
-      '<div class="sub" style="margin-bottom:6px">' + esc(origQty) + ' sheets on hand &middot; ~' + esc(origWeight) + ' lbs</div>' +
-      specsHtml +
-      (origQty > 0
-        ? '<div class="field"><label>Sheets run</label>' +
-            '<input type="number" inputmode="numeric" id="sheetsRunInput" value="' + esc(origQty) + '" min="1" max="' + esc(origQty) + '"></div>' +
-          '<label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:14px;margin-bottom:6px">' +
-            '<input type="checkbox" id="partialSkidToggle" style="width:18px;height:18px"> ' +
-            'This is a partial skid — return leftovers to Current Steel' +
-          '</label>' +
-          '<div class="sub" id="sheetsRunPreview" style="margin-bottom:10px"></div>'
-        : '<div class="sub" style="margin-bottom:10px">No sheet count on this ticket — the whole skid runs as-is.</div>') +
-      testedBwFieldHtml('jobTestedBw', entry) +
-      '<div class="field"><label>Litho Notes (optional)</label>' +
-        '<input id="lithoNoteInput" placeholder="Note kept with this ticket"></div>' +
-      '<button class="btn" id="addTicketToJobBtn">' + (currentJob && currentJob.passMode ? 'Add to pass ' + passCurrent(currentJob).pass : 'Add to Job') + '</button>';
-
-    if (card.scrollIntoView) card.scrollIntoView({ block: 'start' });
-
-    var sheetsRunInput = document.getElementById('sheetsRunInput');
-    var preview = document.getElementById('sheetsRunPreview');
-    var partialToggle = document.getElementById('partialSkidToggle');
-
-    function updatePreview() {
-      if (!preview || !sheetsRunInput) return;
-      var sheets = Number(sheetsRunInput.value) || 0;
-      var estWeight = Math.round(sheets * weightPerSheet * 100) / 100;
-      var remSheets = origQty - sheets;
-      if (remSheets <= 0) {
-        preview.textContent = 'Full skid: ' + sheets + ' sheets (~' + estWeight + ' lbs, estimated).';
-      } else if (partialToggle.checked) {
-        var remWeight = Math.round((origWeight - estWeight) * 100) / 100;
-        preview.textContent = 'Partial skid: ' + sheets + ' sheets coated (~' + estWeight + ' lbs) become a new -LR# ticket. The other ' +
-          remSheets + ' sheets (~' + remWeight + ' lbs) stay as ' + clientBaseTicket(entry ? entry.ticket : '') + ' in Current.';
-      } else {
-        preview.textContent = sheets + ' sheets run. ' + remSheets +
-          ' leftover sheets will be scrapped (not returned to Current Steel).';
+  function llScanTicket(t, opts) {
+    var pass = llData && llData.pass;
+    if (!pass) return;
+    if (llBusy) { toast(L('Still saving the last ticket…', 'Todavía guardando el último ticket…')); return; }
+    opts = opts || {};
+    llBusy = true;
+    llStatus(L('Adding ticket ' + t.ticket + '…', 'Agregando el ticket ' + t.ticket + '…'));
+    runMutation('lithoPassScan', [pass.passId, t.skidId, opts, lithoName(), newOpId()], function (res) {
+      llBusy = false; llStatus('');
+      res = res || {};
+      if (state.view !== 'lithoLine') return;
+      if (res.ask === 'testedBw') {
+        askTestedBw(res, function (v) { llScanTicket(t, Object.assign({}, opts, { testedBw: v })); });
+        return;
       }
-    }
-    if (sheetsRunInput) sheetsRunInput.oninput = updatePreview;
-    clampSheets(sheetsRunInput, origQty);
-    if (partialToggle) partialToggle.onchange = updatePreview;
-    updatePreview();
-
-    document.getElementById('addTicketToJobBtn').onclick = function () {
-      var sheetsRun = sheetsRunInput ? sheetsRunInput.value : '';
-      var lithoNote = document.getElementById('lithoNoteInput').value;
-      var isPartialSkid = !!(partialToggle && partialToggle.checked);
-      var sErr = sheetsError(sheetsRun, origQty);
-      if (sErr) { toast(sErr); return; }
-      var testedBw = readTestedBw('jobTestedBw');
-      if (testedBw === null) { toast('Tested BW must be a number, e.g. ' + testedBwExample(entry)); return; }
-      var opEl = document.getElementById('jobTicketOperator');
-      var operator = opEl ? opEl.value.trim() : currentJob.operator;
-      if (!operator) { toast('Enter your name first'); if (opEl) opEl.focus(); return; }
-      var btn = document.getElementById('addTicketToJobBtn');
-
-      function submit(coatedTicket) {
-        btn.disabled = true; btn.textContent = 'Adding…';
-        runMutation('jobAddTicket',
-          [currentJob.jobId, skidId, sheetsRun, isPartialSkid, lithoNote, operator, newOpId(), coatedTicket || '', testedBw],
-          function (result) {
-            if (result && result.duplicate) { toast('Already recorded'); btn.disabled = false; btn.textContent = 'Add to Job'; return; }
-            warnIfTestedBwDropped(testedBw, result);
-            if (currentJob.passMode) {
-              lastOperator = operator;
-              dropFromQueueCache(skidId);
-              passAddedLocal(result);
-              toast('Added ' + result.ticket + ' to pass ' + result.jobPass + (result.isPartial && result.remainderTicket ? ' — ' + result.remainderSheets + ' sheets stay as ' + result.remainderTicket : ''));
-              renderPassJob();
-              return;
-            }
-            jobAddedTickets.push(result);
-            var msg = 'Added ' + result.ticket;
-            if (result.isPartial && result.remainderTicket) msg += ' — ' + result.remainderSheets + ' sheets stay as ' + result.remainderTicket;
-            else if (result.scrapSheets) msg += ' — ' + result.scrapSheets + ' sheets scrapped';
-            else msg += ' to job';
-            toast(msg);
-            card.style.display = 'none';
-            document.getElementById('jobTicketSearch').value = '';
-            dropFromQueueCache(skidId); // no longer Current — remove from picker right away
-            renderJobQueuePicker('');
-            renderJobAddedList();
-            // No reload here (one per ticket added adds up): the picker already dropped this skid,
-            // the list reloads on the next visit since this device saved, and a search for a new
-            // split remainder that isn't in the list re-checks the server.
-          },
-          function (err) {
-            toast('Error: ' + err.message);
-            btn.disabled = false; btn.textContent = 'Add to Job';
-          });
+      if (res.ask === 'customer') {
+        showModal({ title: L('Change the customer?', '¿Cambiar el cliente?'),
+          message: L('Ticket ' + res.ticket + ' is for ' + res.current + '.\nChange it to ' + res.customer + '?', 'El ticket ' + res.ticket + ' es para ' + res.current + '.\n¿Cambiarlo a ' + res.customer + '?'),
+          confirmText: L('Yes, change to ' + res.customer, 'Sí, cambiar a ' + res.customer), cancelText: L('No — don\'t add it', 'No — no agregarlo'),
+          onConfirm: function () { llScanTicket(t, Object.assign({}, opts, { customerOk: true })); },
+          onCancel: function () { llClearScan(); llFocus(); } });
+        return;
       }
-
-      // Partial skid: coated batch becomes a new -LR# ticket, auto-assigned by the worker. Naming
-      // prompt intentionally turned off (per request) so no one can renumber a ticket during a split.
-      if (isPartialSkid) {
-        var baseTk = clientBaseTicket(entry ? entry.ticket : '');
-        var ran = Number(sheetsRun) || 0;
-        showConfirm('Add to Job',
-          'Coating ' + ran + ' of ' + origQty + ' sheets. The coated batch joins the job with an auto-assigned -LR# ticket; the remaining ' + (origQty - ran) + ' sheets stay as ' + baseTk + ' in Current.',
-          function () { submit(''); });
-      } else {
-        submit('');
-      }
-    };
-  }
-
-  function renderJobAddedList() {
-    var container = document.getElementById('jobAddedList');
-    var countEl = document.getElementById('jobAddedCount');
-    if (countEl) countEl.textContent = jobAddedTickets.length;
-    if (!container) return;
-    if (!jobAddedTickets.length) { container.innerHTML = 'None yet.'; return; }
-    var html = '<table><thead><tr><th>Ticket</th><th>Sheets Run</th><th>Est. Weight</th><th>Tested BW</th><th>Remainder / Scrap</th></tr></thead><tbody>';
-    jobAddedTickets.forEach(function (r) {
-      var last = r.remainderTicket
-        ? esc(r.remainderTicket) + ' (' + esc(r.remainderSheets) + ' sheets)'
-        : (r.scrapSheets ? esc(r.scrapSheets) + ' scrapped' : '&mdash;');
-      // Resumed tickets carry no sheets/weight detail — show a dash instead of "undefined".
-      var sheetsCell = (r.sheetsRun || r.sheetsRun === 0) ? esc(r.sheetsRun) : '&mdash;';
-      var weightCell = (r.estimatedWeightUsed || r.estimatedWeightUsed === 0) ? esc(r.estimatedWeightUsed) + ' lbs' : '&mdash;';
-      html += '<tr><td>' + esc(r.ticket) + '</td><td>' + sheetsCell + '</td><td>' + weightCell + '</td>' +
-        '<td>' + (r.testedBw ? esc(r.testedBw) : '&mdash;') + '</td><td>' + last + '</td></tr>';
+      if (res.already) { toast(L('Ticket ' + (res.ticket || t.ticket) + ' is already in this pass', 'El ticket ' + (res.ticket || t.ticket) + ' ya está en este pase')); llClearScan(); llFocus(); return; }
+      if (res.duplicate) { loadLithoLine(); return; }
+      pass.tickets = [res].concat(pass.tickets.filter(function (x) { return x.skidId !== res.skidId; }));
+      markCacheStatus(res.skidId, 'Pending');
+      allCache.forEach(function (x) { if (x.skidId === res.skidId) x.customer = res.customer; });
+      toast(L('Added ' + res.ticket, 'Agregado ' + res.ticket));
+      if (res.testedBwKept) showInfo(L('Tested BW kept', 'BW probado guardado'), L('Ticket ' + res.ticket + ' was already measured (' + res.testedBw + '). That one is kept.', 'El ticket ' + res.ticket + ' ya se había medido (' + res.testedBw + '). Se queda ese.'), llFocus);
+      redrawLlTickets(); llClearScan(); llFocus();
+    }, function (err) {
+      llBusy = false; llStatus('');
+      passErrModal(L('Could not add ticket ' + t.ticket, 'No se pudo agregar el ticket ' + t.ticket), err, function () {
+        if (/has ended/i.test(String(err && err.message))) loadLithoLine(); else llFocus();
+      });
     });
-    html += '</tbody></table>';
-    container.innerHTML = html;
+  }
+  // Tested BW: needed the first time a ticket is ever run. There's no skipping it: Cancel doesn't
+  // add the ticket. A number far from the ticket's BW is checked once more.
+  function askTestedBw(res, done, problem) {
+    var bw = Number(String(res.bw == null ? '' : res.bw).replace(/[^0-9.]/g, '')) || 0;
+    showPromptModal({
+      title: L('Tested BW — ticket ' + res.ticket, 'BW probado — ticket ' + res.ticket),
+      message: (problem ? problem + ' ' : '') + L('First time this ticket runs: enter its Tested BW.', 'Primera vez que corre este ticket: escriba su BW probado.') +
+        (bw ? ' ' + L('The ticket says ' + bw + '.', 'El ticket dice ' + bw + '.') : ''),
+      inputLabel: L('Tested BW', 'BW probado'), inputMode: 'decimal', placeholder: bw ? String(bw) : '75.2',
+      confirmText: L('Add ticket', 'Agregar ticket'),
+      onConfirm: function (v) {
+        var n = Number(String(v || '').replace(/[,\s]/g, ''));
+        if (!v || !isFinite(n) || n <= 0) { askTestedBw(res, done, L('Enter a number, e.g. 75.2.', 'Escriba un número, p. ej. 75.2.')); return; }
+        if (bw && Math.abs(n - bw) / bw > 0.15) {
+          showModal({ title: L('Check the Tested BW', 'Revise el BW probado'),
+            message: L('You entered ' + n + ' but the ticket says ' + bw + '. Is ' + n + ' right?', 'Escribió ' + n + ' pero el ticket dice ' + bw + '. ¿Es correcto ' + n + '?'),
+            confirmText: L('Yes, ' + n + ' is right', 'Sí, ' + n + ' es correcto'), cancelText: L('No, fix it', 'No, corregir'),
+            onConfirm: function () { done(String(n)); }, onCancel: function () { askTestedBw(res, done); } });
+          return;
+        }
+        done(String(n));
+      },
+      onCancel: function () { llClearScan(); llFocus(); }
+    });
+  }
+  function llUndo(skidId) {
+    var pass = llData && llData.pass;
+    if (!pass) return;
+    var t = pass.tickets.filter(function (x) { return x.skidId === skidId; })[0] || { ticket: skidId };
+    showConfirm(L('Undo ticket ' + t.ticket + '?', '¿Deshacer el ticket ' + t.ticket + '?'),
+      L('Takes it out of this pass. Its coating from this pass comes off.', 'Lo saca de este pase. Se quita su recubrimiento de este pase.'),
+      function () {
+        runMutation('removeFromLithoPass', [pass.passId, skidId, lithoName(), newOpId()], function (res) {
+          pass.tickets = pass.tickets.filter(function (x) { return x.skidId !== skidId; });
+          if (res && res.status) markCacheStatus(skidId, res.status);
+          toast(L('Ticket ' + t.ticket + ' taken out', 'Ticket ' + t.ticket + ' quitado'));
+          if (state.view === 'lithoLine') { redrawLlTickets(); llFocus(); }
+        }, function (err) { passErrModal(L('Could not undo', 'No se pudo deshacer'), err, loadLithoLine); });
+      }, L('Undo', 'Deshacer'), 'warn');
+  }
+  // A ticket that isn't in the app: add it (the usual Add Ticket form), then back to the line,
+  // where it goes straight into the pass.
+  function llAddOnTheSpot(ticketNo) {
+    openAddTicket(ticketNo, function (result) {
+      llPending = { skidId: (result && result.skidId) || '', ticket: (result && result.ticket) || ticketNo };
+      openLithoLine();
+    });
+  }
+
+  // ================= FOREMAN REVIEW =========================================================
+  // The passes with tickets waiting, by line and day. Open one to check it, fix what's wrong (the
+  // coating or customer of the whole pass; a ticket's size, customer or Tested BW), take out a
+  // wrong ticket and approve. Jobs from before passes stay listed until they're approved or emptied.
+  var lrData = null;   // getLithoReview(): { passes, oldJobs }
+  function openLithoReview() {
+    if (!lithoUser) { openLithoLogin(); return; }
+    if (!managerOnly()) return;
+    state.view = 'lithoReview'; state.skid = null; state.passId = null;
+    var tok = nextViewToken();
+    showTabbar(false); showBack(true); setDept(L('Foreman Review', 'Revisión del supervisor'));
+    var view = document.getElementById('view');
+    view.innerHTML = '<div class="loading">' + esc(L('Loading the passes…', 'Cargando los pases…')) + '</div>';
+    google.script.run.withSuccessHandler(function (res) {
+      if (tok !== viewToken) return;
+      lrData = res || { passes: [], oldJobs: [] };
+      renderLithoReview();
+    }).withFailureHandler(function (err) {
+      if (tok !== viewToken) return;
+      view.innerHTML = '<div class="card empty">' + esc(passErrText(err)) + '</div>';
+    }).getLithoReview();
+  }
+  function lrDayLabel(ymd) {
+    var m = /^(\d{4})-(\d\d)-(\d\d)/.exec(String(ymd || ''));
+    if (!m) return String(ymd || '');
+    var d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    var days = LANG === 'es' ? ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'] : ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    return days[d.getDay()] + ' ' + Number(m[2]) + '/' + Number(m[3]);
+  }
+  function renderLithoReview() {
+    var view = document.getElementById('view'), d = lrData || { passes: [], oldJobs: [] };
+    var passes = d.passes || [], html = '';
+    html += '<div class="card"><h3 style="margin-top:0">' + esc(L('Foreman Review', 'Revisión del supervisor')) + '</h3>' +
+      '<div class="sub">' + esc(L('Passes with tickets waiting for approval. Open one to check it, fix it and approve it. A ticket goes to WIP once all its passes are approved.',
+        'Pases con tickets esperando aprobación. Abra uno para revisarlo, corregirlo y aprobarlo. Un ticket pasa a WIP cuando todos sus pases están aprobados.')) + '</div></div>';
+    if (!passes.length) html += '<div class="card empty">' + esc(L('No passes waiting.', 'No hay pases esperando.')) + '</div>';
+    var lines = LITHO_LINES.slice();
+    passes.forEach(function (p) { if (lines.indexOf(p.line) === -1) lines.push(p.line); });
+    lines.forEach(function (line) {
+      var ps = passes.filter(function (p) { return p.line === line; });
+      if (!ps.length) return;
+      html += '<h3 style="margin:18px 0 6px;font-size:18px">' + esc(line || L('(no line)', '(sin línea)')) + '</h3>';
+      var byDay = {}, order = [];
+      ps.forEach(function (p) { var k = p.date || ''; if (!byDay[k]) { byDay[k] = []; order.push(k); } byDay[k].push(p); });
+      order.forEach(function (k) {
+        html += '<div class="sub" style="margin:8px 0 4px;font-weight:700">' + esc(lrDayLabel(k)) + '</div><div class="card" style="padding:4px 12px">';
+        byDay[k].forEach(function (p) {
+          html += '<div class="queue-item" data-lrpass="' + esc(p.passId) + '" style="cursor:pointer">' +
+            '<div style="min-width:0"><div class="ticket-id">' + esc(p.item) + (p.chemCode ? ' <span class="sub" style="font-weight:400">· ' + esc(p.chemCode) + '</span>' : '') + '</div>' +
+              '<div style="font-size:15px">' + esc(p.customer) + '</div>' +
+              '<div class="sub">' + esc(p.passId) + ' · ' + esc(L(p.count + ' ticket(s)', p.count + ' ticket(s)')) +
+                (p.waiting !== p.count ? ' · ' + esc(L(p.waiting + ' waiting', p.waiting + ' esperando')) : '') + ' · ' + money(p.cost) +
+                (p.status === 'Running' ? ' · ' + esc(L('running now', 'corriendo ahora')) : '') + '</div>' +
+              (p.unpriced ? '<div class="sub" style="color:var(--warn);font-weight:600">⚠ ' + esc(L(p.unpriced + ' with no price yet (size not clear)', p.unpriced + ' sin precio aún (tamaño no claro)')) + '</div>' : '') +
+            '</div><div class="sub" style="white-space:nowrap;color:var(--accent);font-weight:600">' + esc(L('Open', 'Abrir')) + ' &rsaquo;</div></div>';
+        });
+        html += '</div>';
+      });
+    });
+    var old = d.oldJobs || [];
+    if (old.length) {
+      html += '<h3 style="margin:20px 0 6px;font-size:17px">' + esc(L('Old jobs (from before passes)', 'Trabajos viejos (de antes de los pases)')) + '</h3><div class="card" style="padding:4px 12px">' +
+        old.map(function (j) {
+          return '<div class="queue-item" data-lrjob="' + esc(j.jobId) + '" style="cursor:pointer"><div style="min-width:0">' +
+            '<div class="ticket-id">' + esc(j.description || L('(untitled job)', '(trabajo sin nombre)')) + ' <span class="sub" style="font-weight:400">' + esc(j.jobId) + '</span></div>' +
+            (j.coatings ? '<div class="sub">' + esc(j.coatings) + '</div>' : '') +
+            '<div class="sub">' + esc(L(j.ticketCount + ' ticket(s)', j.ticketCount + ' ticket(s)')) + (j.createdAt ? ' · ' + esc(j.createdAt) : '') + (j.createdBy ? ' · ' + esc(j.createdBy) : '') + '</div></div>' +
+            '<div class="sub" style="white-space:nowrap;color:var(--accent);font-weight:600">' + esc(L('Open', 'Abrir')) + ' &rsaquo;</div></div>';
+        }).join('') + '</div>';
+    }
+    view.innerHTML = html;
+    Array.prototype.forEach.call(view.querySelectorAll('[data-lrpass]'), function (el) {
+      el.onclick = function () { openLithoPass(el.getAttribute('data-lrpass')); };
+    });
+    Array.prototype.forEach.call(view.querySelectorAll('[data-lrjob]'), function (el) {
+      el.onclick = function () { openJob(el.getAttribute('data-lrjob')); };
+    });
+  }
+
+  // ---- One pass ----
+  var lpData = null;   // getLithoPassDetail(): { pass: {..., tickets[]}, customers }
+  var lpPanel = '';    // the open fix panel: '' | 'coat' | 'cust' | 'tk:<skidId>'
+  function openLithoPass(passId) {
+    if (!lithoUser) { openLithoLogin(); return; }
+    if (!managerOnly()) return;
+    state.view = 'lithoPass'; state.passId = passId; state.skid = null;
+    lpPanel = '';
+    loadLithoPass();
+  }
+  function loadLithoPass() {
+    var tok = nextViewToken();
+    showTabbar(false); showBack(true); setDept(L('Foreman Review', 'Revisión del supervisor'));
+    var view = document.getElementById('view');
+    view.innerHTML = '<div class="loading">' + esc(L('Loading the pass…', 'Cargando el pase…')) + '</div>';
+    google.script.run.withSuccessHandler(function (res) {
+      if (tok !== viewToken) return;
+      ensureRateData(function () { if (tok === viewToken) { lpData = res; renderLithoPass(); } });
+    }).withFailureHandler(function (err) {
+      if (tok !== viewToken) return;
+      view.innerHTML = '<div class="card empty">' + esc(passErrText(err)) + '</div>';
+    }).getLithoPassDetail(state.passId);
+  }
+  // The sizes a coating is priced on (the flat-price group isn't a size).
+  function lpSizeGroups(item) {
+    return rateGroups().filter(function (g) {
+      return g !== rateData.addonGroup && rateSubs(g).some(function (s) { return rateItems(g, s).some(function (it) { return it.item === item; }); });
+    });
+  }
+  function lpSubsFor(g, item) {
+    return rateSubs(g).filter(function (s) { return rateItems(g, s).some(function (it) { return it.item === item; }); })
+      .sort(function (a, b) { return (parseInt(String(b).replace(/\D/g, ''), 10) || 0) - (parseInt(String(a).replace(/\D/g, ''), 10) || 0); });
+  }
+  function lpCustomersHtml(listId, current) {
+    var custs = ((lpData && lpData.customers) || []).filter(function (c) { return c.toLowerCase() !== String(current || '').toLowerCase(); });
+    return '<datalist id="' + listId + '">' + custs.map(function (c) { return '<option value="' + esc(c) + '">'; }).join('') + '</datalist>';
+  }
+  function renderLithoPass() {
+    var view = document.getElementById('view'), p = lpData.pass, tks = p.tickets || [];
+    var waiting = tks.filter(function (t) { return !t.approved; }).length;
+    var total = tks.reduce(function (s, t) { return s + (Number(t.cost) || 0); }, 0);
+    var html = '<div class="card">' +
+      '<div class="ticket-id" style="font-size:19px">' + esc(p.item) + (p.chemCode ? ' <span class="sub" style="font-weight:400">· ' + esc(p.chemCode) + '</span>' : '') +
+        ' <span class="badge ' + (p.status === 'Running' ? 'inprogress' : 'notstarted') + '">' + esc(p.status === 'Running' ? L('Running', 'Corriendo') : L('Ended', 'Terminado')) + '</span></div>' +
+      '<div style="font-size:16px;margin-top:4px">' + esc(L('Customer', 'Cliente')) + ': <strong>' + esc(p.customer) + '</strong></div>' +
+      '<div class="sub" style="margin-top:4px">' + esc(p.line) + ' · ' + esc(p.passId) + ' · ' + esc(L('started', 'empezó')) + ' ' + esc(String(p.createdAt).slice(0, 16)) + (p.createdBy ? ' · ' + esc(p.createdBy) : '') + '</div>' +
+      '<div class="row" style="margin-top:10px">' +
+        '<div class="stat"><div class="num">' + tks.length + '</div><div class="label">' + esc(L('Tickets', 'Tickets')) + '</div></div>' +
+        '<div class="stat"><div class="num">' + waiting + '</div><div class="label">' + esc(L('Waiting', 'Esperando')) + '</div></div>' +
+        '<div class="stat"><div class="num">' + money(total) + '</div><div class="label">' + esc(L('Litho cost', 'Costo de litho')) + '</div></div>' +
+      '</div>' +
+      '<div class="row" style="margin-top:10px">' +
+        '<button class="btn secondary" id="lpCoatBtn" style="flex:1">' + esc(L('Change coating', 'Cambiar recubrimiento')) + '</button>' +
+        '<button class="btn secondary" id="lpCustBtn" style="flex:1">' + esc(L('Change customer', 'Cambiar cliente')) + '</button>' +
+      '</div>';
+    if (lpPanel === 'coat') {
+      html += '<div style="margin-top:12px;border-top:1px solid var(--line);padding-top:12px">' +
+        '<div class="sub" style="margin-bottom:8px">' + esc(L('Pick the right coating. Every ticket in the pass is priced again.', 'Escoja el recubrimiento correcto. Se vuelve a calcular el precio de cada ticket del pase.')) + '</div>' +
+        coatPickHtml('lpCoat', '') + '</div>';
+    }
+    if (lpPanel === 'cust') {
+      html += '<div style="margin-top:12px;border-top:1px solid var(--line);padding-top:12px">' +
+        '<div class="field"><label>' + esc(L('Customer for the whole pass', 'Cliente de todo el pase')) + '</label>' +
+          '<input id="lpCust" list="lpCustList" autocomplete="off" value="' + esc(p.customer) + '">' + lpCustomersHtml('lpCustList', p.customer) + '</div>' +
+        '<div class="row"><button class="btn secondary" id="lpCustCancel" style="flex:1">' + esc(L('Cancel', 'Cancelar')) + '</button>' +
+          '<button class="btn" id="lpCustSave" style="flex:2">' + esc(L('Save customer', 'Guardar cliente')) + '</button></div></div>';
+    }
+    html += '</div>';
+    html += '<div class="card"><h3 style="margin-top:0;font-size:15px">' + esc(L('Tickets', 'Tickets')) + ' (' + tks.length + ')</h3>';
+    if (!tks.length) html += '<div class="sub">' + esc(L('No tickets in this pass.', 'No hay tickets en este pase.')) + '</div>';
+    else html += '<div class="sub" style="margin-bottom:6px">' + esc(L('Tap a ticket number to open the ticket.', 'Toque un número de ticket para abrirlo.')) + '</div>';
+    tks.forEach(function (t) {
+      var tested = t.testedBw !== '' && t.testedBw != null ? t.testedBw : '—';
+      html += '<div class="queue-item" style="flex-wrap:wrap">' +
+        '<div style="min-width:0;flex:1">' +
+          '<div class="ticket-id"><span class="ticket-link" data-lpopen="' + esc(t.skidId) + '">' + esc(t.ticket) + '</span> ' +
+            '<span class="badge ' + badgeClassFor(t.status) + '">' + esc(t.status) + '</span>' + (t.approved ? ' <span class="sub">✓ ' + esc(L('approved', 'aprobado')) + '</span>' : '') + '</div>' +
+          '<div class="sub">' + esc(L('End Use', 'Uso final')) + ' ' + esc(t.endUse || '—') + ' · BW ' + esc(t.bw || '—') + ' · ' + esc(L('Tested BW', 'BW probado')) + ' ' + esc(tested) + '</div>' +
+          '<div class="sub">' + (t.unpriced
+            ? '<span style="color:var(--warn);font-weight:600">⚠ ' + esc(L('No price yet — tap Fix and set its size', 'Sin precio aún — toque Corregir y ponga su tamaño')) + '</span>'
+            : esc(t.group) + (t.sub ? ' · ' + esc(t.sub) : '') + ' · ' + money(t.cost)) +
+            (t.customer && t.customer.toLowerCase() !== String(p.customer).toLowerCase() ? ' · ' + esc(L('for', 'para')) + ' ' + esc(t.customer) : '') + '</div>' +
+        '</div>' +
+        '<div style="white-space:nowrap">' +
+          '<button class="btn secondary" data-lpfix="' + esc(t.skidId) + '" style="padding:8px 12px;font-size:14px">' + esc(L('Fix', 'Corregir')) + '</button> ' +
+          '<button class="btn secondary" data-lprm="' + esc(t.skidId) + '" style="padding:8px 12px;font-size:14px">' + esc(L('Remove', 'Quitar')) + '</button>' +
+        '</div>' +
+        (lpPanel === 'tk:' + t.skidId ? '<div style="flex-basis:100%">' + lpTicketPanelHtml(t) + '</div>' : '') +
+      '</div>';
+    });
+    html += '</div>';
+    if (tks.length) {
+      html += '<div class="card"><h3 style="margin-top:0;font-size:15px">' + esc(L('Approve', 'Aprobar')) + '</h3>' +
+        '<div class="sub" style="margin-bottom:10px">' + esc(waiting
+          ? L('Approving sends its tickets to WIP. A ticket that is also in another pass still waiting stays Pending until that pass is approved too.',
+            'Al aprobar, sus tickets pasan a WIP. Un ticket que también está en otro pase que sigue esperando se queda en Pending hasta que ese pase también se apruebe.')
+          : L('Every ticket in this pass is approved.', 'Todos los tickets de este pase están aprobados.')) + '</div>' +
+        (waiting ? '<button class="btn success" id="lpApprove" style="width:100%">' + esc(L('Approve pass', 'Aprobar pase')) + ' (' + waiting + ')</button>' : '') +
+      '</div>';
+    }
+    view.innerHTML = html;
+    wireLithoPass();
+  }
+  function lpTicketPanelHtml(t) {
+    var groups = lpSizeGroups(t.item);
+    var html = '<div style="margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:8px">';
+    if (groups.length) {
+      var g = groups.indexOf(t.group) !== -1 ? t.group : '';
+      var subs = g ? lpSubsFor(g, t.item) : [];
+      html += '<div class="row">' + selectField('lpGroup', L('Size', 'Tamaño'), groups, g) +
+        '<div id="lpSubBox" style="flex:1">' + lpSubFieldHtml(subs, t.sub) + '</div></div>';
+    }
+    html += '<div class="row">' +
+        '<div class="field"><label>' + esc(L('Tested BW', 'BW probado')) + '</label><input id="lpTested" inputmode="decimal" autocomplete="off" value="' + esc(t.testedBw != null ? t.testedBw : '') + '"></div>' +
+        '<div class="field"><label>' + esc(L('Customer', 'Cliente')) + '</label><input id="lpTkCust" list="lpTkCustList" autocomplete="off" value="' + esc(t.customer || '') + '">' + lpCustomersHtml('lpTkCustList', t.customer) + '</div>' +
+      '</div>' +
+      '<div class="row"><button class="btn secondary" id="lpTkCancel" style="flex:1">' + esc(L('Cancel', 'Cancelar')) + '</button>' +
+        '<button class="btn" id="lpTkSave" data-sk="' + esc(t.skidId) + '" style="flex:2">' + esc(L('Save', 'Guardar')) + '</button></div></div>';
+    return html;
+  }
+  // #OUT only where the size has more than one (the ENDS sizes have none).
+  function lpSubFieldHtml(subs, cur) {
+    if (!subs.length || (subs.length === 1 && !subs[0])) return '<input type="hidden" id="lpSub" value="' + esc(subs[0] || '') + '">';
+    return selectField('lpSub', '#OUT', subs, subs.indexOf(cur) !== -1 ? cur : subs[0]);
+  }
+  function lpSave(fnName, args, done) {
+    runMutation(fnName, args, function (res) {
+      if (state.view !== 'lithoPass') return;
+      if (res && res.pass) { lpData = res; lpPanel = ''; renderLithoPass(); }
+      else loadLithoPass();
+      if (done) done(res);
+    }, function (err) { passErrModal(L('Could not save', 'No se pudo guardar'), err, loadLithoPass); });
+  }
+  function wireLithoPass() {
+    var p = lpData.pass;
+    document.getElementById('lpCoatBtn').onclick = function () { lpPanel = lpPanel === 'coat' ? '' : 'coat'; renderLithoPass(); var i = document.getElementById('lpCoatCode'); if (i) i.focus(); };
+    document.getElementById('lpCustBtn').onclick = function () { lpPanel = lpPanel === 'cust' ? '' : 'cust'; renderLithoPass(); };
+    if (lpPanel === 'coat') wireCoatPick('lpCoat', function (c) {
+      if (!c) return;
+      if (c.item === p.item) { toast(L('That is the coating already', 'Ese ya es el recubrimiento')); return; }
+      showConfirm(L('Change the coating?', '¿Cambiar el recubrimiento?'),
+        L('Change ' + p.tickets.length + ' ticket(s) from ' + p.item + ' to ' + c.item + '? Their prices are worked out again and they wait for approval again.',
+          '¿Cambiar ' + p.tickets.length + ' ticket(s) de ' + p.item + ' a ' + c.item + '? Sus precios se calculan otra vez y vuelven a esperar aprobación.'),
+        function () {
+          lpSave('fixLithoPass', [p.passId, { item: c.item, chemCode: c.chemCode }, lithoName(), newOpId()], function (res) {
+            toast(L('Coating changed', 'Recubrimiento cambiado'));
+            if (res && res.skipped && res.skipped.length) showInfo(L('Some tickets were left as they were', 'Algunos tickets se quedaron igual'), L('Not changed (used or moved since): ', 'Sin cambiar (usados o movidos desde entonces): ') + res.skipped.join(', '));
+          });
+        }, L('Change', 'Cambiar'));
+    });
+    var cs = document.getElementById('lpCustSave');
+    if (cs) cs.onclick = function () {
+      var c = cleanCustomer(document.getElementById('lpCust').value), bad = customerProblem(c);
+      if (bad) { toast(bad); return; }
+      if (c === p.customer) { lpPanel = ''; renderLithoPass(); return; }
+      lpSave('fixLithoPass', [p.passId, { customer: c }, lithoName(), newOpId()], function () { toast(L('Customer changed', 'Cliente cambiado')); });
+    };
+    var cc = document.getElementById('lpCustCancel');
+    if (cc) cc.onclick = function () { lpPanel = ''; renderLithoPass(); };
+    Array.prototype.forEach.call(document.querySelectorAll('[data-lpopen]'), function (el) {
+      el.onclick = function () { var pid = p.passId; openCard(el.getAttribute('data-lpopen')); state.returnToPass = pid; };
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-lpfix]'), function (b) {
+      b.onclick = function () { var k = 'tk:' + b.getAttribute('data-lpfix'); lpPanel = lpPanel === k ? '' : k; renderLithoPass(); };
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-lprm]'), function (b) {
+      b.onclick = function () {
+        var sk = b.getAttribute('data-lprm'), t = p.tickets.filter(function (x) { return x.skidId === sk; })[0] || { ticket: sk };
+        showConfirm(L('Remove ticket ' + t.ticket + '?', '¿Quitar el ticket ' + t.ticket + '?'),
+          L('Takes it out of this pass. Its coating from this pass comes off and it goes back to how it was before.', 'Lo saca de este pase. Se quita su recubrimiento de este pase y regresa a como estaba antes.'),
+          function () {
+            b.disabled = true;
+            runMutation('removeFromLithoPass', [p.passId, sk, lithoName(), newOpId()],
+              function () { toast(L('Ticket ' + t.ticket + ' removed', 'Ticket ' + t.ticket + ' quitado')); if (state.view === 'lithoPass') loadLithoPass(); },
+              function (err) { b.disabled = false; passErrModal(L('Could not remove', 'No se pudo quitar'), err, loadLithoPass); });
+          }, L('Remove', 'Quitar'), 'warn');
+      };
+    });
+    // A ticket's fix panel
+    var grp = document.getElementById('lpGroup');
+    var open = lpPanel.indexOf('tk:') === 0 ? p.tickets.filter(function (x) { return 'tk:' + x.skidId === lpPanel; })[0] : null;
+    if (grp && open) grp.onchange = function () { document.getElementById('lpSubBox').innerHTML = lpSubFieldHtml(grp.value ? lpSubsFor(grp.value, open.item) : [], ''); };
+    var tc = document.getElementById('lpTkCancel');
+    if (tc) tc.onclick = function () { lpPanel = ''; renderLithoPass(); };
+    var ts = document.getElementById('lpTkSave');
+    if (ts && open) ts.onclick = function () {
+      var f = {};
+      if (grp) {
+        var g = grp.value, sEl = document.getElementById('lpSub'), s = sEl ? sEl.value : '';
+        if (g && (g !== open.group || s !== String(open.sub || ''))) { f.group = g; f.sub = s; }
+      }
+      var tv = document.getElementById('lpTested').value.trim();
+      if (tv !== String(open.testedBw == null ? '' : open.testedBw).trim()) {
+        var n = Number(tv.replace(/[,\s]/g, ''));
+        if (!tv || !isFinite(n) || n <= 0) { toast(L('Tested BW must be a number, e.g. 75.2', 'El BW probado debe ser un número, p. ej. 75.2')); return; }
+        f.testedBw = tv;
+      }
+      var c = cleanCustomer(document.getElementById('lpTkCust').value);
+      if (c !== cleanCustomer(open.customer)) {
+        var bad = customerProblem(c);
+        if (bad) { toast(bad); return; }
+        f.customer = c;
+      }
+      if (!Object.keys(f).length) { lpPanel = ''; renderLithoPass(); return; }
+      ts.disabled = true;
+      lpSave('fixLithoPassTicket', [p.passId, open.skidId, f, lithoName(), newOpId()], function () { toast(L('Ticket ' + open.ticket + ' saved', 'Ticket ' + open.ticket + ' guardado')); });
+    };
+    var ap = document.getElementById('lpApprove');
+    if (ap) ap.onclick = function () { lpApprove(ap); };
+  }
+  function lpApprove(btn) {
+    var p = lpData.pass, waiting = (p.tickets || []).filter(function (t) { return !t.approved; });
+    var unpriced = waiting.filter(function (t) { return t.unpriced; });
+    function go() {
+      btn.disabled = true;
+      runMutation('approveLithoPass', [p.passId, lithoName(), newOpId()], function (res) {
+        res = res || {};
+        showInfo(L('Pass approved', 'Pase aprobado'),
+          L((res.wip || 0) + ' ticket(s) went to WIP.', (res.wip || 0) + ' ticket(s) pasaron a WIP.') +
+            (res.waitingElsewhere ? ' ' + L(res.waitingElsewhere + ' still wait for another pass.', res.waitingElsewhere + ' siguen esperando otro pase.') : ''),
+          openLithoReview);
+      }, function (err) { btn.disabled = false; passErrModal(L('Could not approve', 'No se pudo aprobar'), err, loadLithoPass); });
+    }
+    if (unpriced.length) {
+      showModal({ title: L('Some tickets have no price', 'Algunos tickets no tienen precio'),
+        message: L(unpriced.length + ' ticket(s) have no price yet because their size isn\'t clear. If you approve now they go at $0.\nTo price them first, tap Fix on each and set its size.',
+          unpriced.length + ' ticket(s) no tienen precio porque su tamaño no está claro. Si aprueba ahora van a $0.\nPara ponerles precio primero, toque Corregir en cada uno y ponga su tamaño.'),
+        confirmText: L('Approve at $0', 'Aprobar a $0'), cancelText: L('Go back', 'Regresar'), variant: 'warn', onConfirm: go });
+      return;
+    }
+    showConfirm(L('Approve this pass?', '¿Aprobar este pase?'),
+      L('Approve ' + waiting.length + ' ticket(s) in ' + p.passId + ' (' + p.item + ' for ' + p.customer + ')?', '¿Aprobar ' + waiting.length + ' ticket(s) de ' + p.passId + ' (' + p.item + ' para ' + p.customer + ')?'),
+      go, L('Approve', 'Aprobar'));
   }
 
   // ================= PRODUCTION department =================================================
@@ -11116,7 +10748,7 @@
         '<div class="sub" style="margin-bottom:12px">Scan or type a ticket / skid number to add it to the list, then mark them all Used. Pick the date the steel was used — it defaults to the previous work day. A skid that&rsquo;s already Used can be added again for another occasion — it&rsquo;s flagged &ldquo;re-use&rdquo; and the extra use is recorded in its Comments.</div>' +
         '<div class="field"><label>Date used</label><input type="date" id="usedDate" value="' + esc(prevWorkdayStr()) + '" max="' + esc(todayStr()) + '"></div>' +
         '<div class="row" style="align-items:flex-end">' +
-          '<div class="field" style="flex:1;margin:0"><label>Ticket / Skid #</label><input id="usedAddInput" placeholder="scan or type…" autocomplete="off"></div>' +
+          '<div class="field" style="flex:1;margin:0"><label>Ticket / Skid #</label><input id="usedAddInput" data-scan placeholder="scan or type…" autocomplete="off"></div>' +
           '<button class="btn" id="usedAddBtn" style="margin-left:8px">+ Add</button>' +
         '</div>' +
         '<div id="usedPicker" style="margin-top:8px"></div>' +

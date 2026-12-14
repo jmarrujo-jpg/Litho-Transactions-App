@@ -543,7 +543,7 @@ await concurrency(envBase, 'in-worker lock');
   ok('Current -> Used stamps today, via Database', s2['Status'] === 'Used' && /^\d{4}-\d\d-\d\d$/.test(s2['Used At']) && s2['Used Via'] === 'Database', s2);
   const s4 = skidRow(f, 'SKD-000004');
   ok('Used -> WIP clears the used date', s4['Status'] === 'WIP' && !s4['Used At'] && !s4['Used Via'], s4);
-  ok('Pending ticket refused with a reason', skidRow(f, 'SKD-000005')['Status'] === 'Pending' && r.result.skipped.some((x) => x.skidId === 'SKD-000005' && /Review Jobs/.test(x.reason)), r.result.skipped);
+  ok('Pending ticket refused with a reason', skidRow(f, 'SKD-000005')['Status'] === 'Pending' && r.result.skipped.some((x) => x.skidId === 'SKD-000005' && /Foreman Review/.test(x.reason)), r.result.skipped);
   const log1 = txFor(f, 'SKD-000001');
   ok('status change and removal logged once each (after the retry)', log1.filter((t) => t['Item'] === 'STATUS CHANGED (DATABASE)').length === 1
     && log1.filter((t) => t['Item'] === 'COATING REMOVED (VOID)').length === 1 && log1.some((t) => /WIP → Current/.test(t['Notes'])), log1.map((t) => [t['Item'], t['Notes']]));
@@ -2027,6 +2027,294 @@ await concurrency(envBase, 'in-worker lock');
   ok('labels: at least one', !zero.ok && /between 1 and 99/.test(zero.error), zero);
   const cut = await call('cutCoil', ['SKD-000004', '2026-12-11', 1, [{ weight: 1000, qty: 100 }], 'used', 'op-cut-lab']);
   ok('labels: the coil line report still numbers by its own count (-102 = the first label printed)', cut.ok && f.rows(SID, 'Steel Tickets').some((r) => r['Ticket'] === '121126-102'), cut);
+}
+
+// ===== Litho passes: the line's coating runs and Foreman Review =====
+const MASTER_P = MASTER_H.concat(['Tested BW', 'Approved At', 'Approved By']);
+const RATE_P = [RATE_H,
+  ['603X408,409,410,700,812', '5-OUT', '', 'OUTSIDE SIZE COAT', '51S28AA', 2, 3, 5],
+  ['603X408,409,410,700,812', '10-OUT', '', 'OUTSIDE SIZE COAT', '51S28AA', 1, 2, 3],
+  ['603X408,409,410,700,812', '10-OUT', '', 'OUTSIDE CLEAR BODY VARNISH', '51S01AB', 2, 2, 4],
+  ['603X408,409,410,700,812', '10-OUT', '', 'OUTSIDE CLEAR END ENAMEL', '51S01AB', 1, 1, 2],
+  ['401 & 404 ENDS', '', '', 'OUTSIDE CLEAR END ENAMEL', '51S01AB', 0.5, 1, 1.5],
+  ['211 Diameter', '28-OUT', '', 'OUTSIDE SIZE COAT', '51S28AA', 0.5, 0.75, 1.25],
+  ['Specialty / Low Volume / Setup', '', '', 'WAX ONLY', '', 3, 4, 7],
+];
+function pskid(t, id, status, endUse, bw, extra) {
+  const o = Object.assign({ 'Ticket': t, 'Skid ID': id, 'Status': status, 'QTY/LOAD': 500, 'Weight': 2500, 'Litho': '', 'End Use': endUse, 'BW': bw }, extra || {});
+  return MASTER_P.map((h) => (o[h] == null ? '' : o[h]));
+}
+function freshPasses() {
+  const fake = makeFake({ [SID]: {
+    'Steel Tickets': [MASTER_P,
+      pskid('100', 'SKD-000001', 'Current', '603X700', 75),
+      pskid('101', 'SKD-000002', 'Current', '603X408', 80, { 'Tested BW': 79.5 }),
+      pskid('102', 'SKD-000003', 'WIP', 'MISC', 70, { 'Litho': 10 }),
+      pskid('103', 'SKD-000004', 'Current', '404 ENDS', 65),
+      pskid('104', 'SKD-000005', 'Used', '603X408', 80),
+      pskid('105', 'SKD-000006', 'Pending', '603X408', 80, { 'Job ID': 'JOB-000001' }),
+      pskid('106', 'SKD-000007', 'Current', '211 OIL', 90),
+      pskid('107', 'SKD-000008', 'Current', '603X408', 75),
+    ],
+    'Transactions': [TX_H],
+    'Litho Rate Table': RATE_P,
+    'Litho Jobs': [JOBS_H, ['JOB-000001', '2026-12-01 08:00:00', 'Alex', 'Old run', 'SIZE', '[]', 1, 'Open', '', '', '', '']],
+  } });
+  globalThis.fetch = fake.fetchImpl;
+  return fake;
+}
+const passRow = (fake, id) => fake.rows(SID, 'Litho Jobs').filter((j) => j['Job ID'] === id)[0];
+const tkOf = (r, id) => (r && r.result && r.result.pass ? r.result.pass.tickets.filter((t) => t.skidId === id)[0] : null) || {};
+
+// P1. Start a pass, scan tickets (Tested BW once, prices by size), another line, customers, undo,
+// approve (WIP once every pass is approved), fix the pass / one ticket, remove.
+{ const f = freshPasses();
+  const L3 = 'Litho Line 3', L1 = 'Litho Line 1';
+  const e0 = await call('getLithoLine', [L3]);
+  ok('pass: a line with no pass yet', e0.ok && e0.result.line === L3 && e0.result.pass === null && e0.result.customers.length === 0, e0);
+  const badLine = await call('getLithoLine', ['Line 9']);
+  ok('pass: only the litho lines', !badLine.ok && /Pick the line/.test(badLine.error), badLine);
+  const noCust = await call('createLithoPass', [L3, { item: 'OUTSIDE SIZE COAT' }, '  ', 'Ann', 'op-pc0']);
+  ok('pass: the customer is required', !noCust.ok && /Enter the customer/.test(noCust.error), noCust);
+  const gp = await call('createLithoPass', [L3, { item: 'OUTSIDE SIZE COAT' }, 'G/P', 'Ann', 'op-pc0b']);
+  ok('pass: never G/P', !gp.ok && /not G\/P/.test(gp.error), gp);
+  const noItem = await call('createLithoPass', [L3, { item: 'PAINT' }, 'Acme Foods', 'Ann', 'op-pc0c']);
+  ok('pass: the coating must be in the rate table', !noItem.ok && /no coating called PAINT/.test(noItem.error), noItem);
+  const noOp = await call('createLithoPass', [L3, { item: 'OUTSIDE SIZE COAT' }, 'Acme Foods', '', 'op-pc0d']);
+  ok('pass: needs who is running it', !noOp.ok && /Pick your name/.test(noOp.error), noOp);
+  ok('pass: nothing saved by the refused ones', f.rows(SID, 'Litho Jobs').length === 1);
+  const c1 = await call('createLithoPass', [L3, { item: 'OUTSIDE SIZE COAT' }, '  Acme   Foods ', 'Ann', 'op-pc1']);
+  const P1 = c1.ok && c1.result.pass && c1.result.pass.passId;
+  ok('pass: started (chem code from the rate table, customer tidied)', c1.ok && P1 === 'PASS-000001' && c1.result.pass.status === 'Running' && c1.result.pass.item === 'OUTSIDE SIZE COAT'
+    && c1.result.pass.chemCode === '51S28AA' && c1.result.pass.customer === 'Acme Foods' && c1.result.pass.tickets.length === 0 && c1.result.pass.line === L3, c1);
+  const prow = passRow(f, P1);
+  ok('pass: saved on Litho Jobs as a Pass', prow && prow['Kind'] === 'Pass' && prow['Line'] === L3 && prow['Status'] === 'Running' && prow['Description'] === 'Acme Foods'
+    && prow['Created By'] === 'Ann' && prow['Coatings'] === 'OUTSIDE SIZE COAT (51S28AA)', prow);
+  const c1b = await call('createLithoPass', [L3, { item: 'OUTSIDE SIZE COAT' }, 'Acme Foods', 'Ann', 'op-pc1']);
+  ok('pass: a retry starts no second pass', c1b.ok && c1b.result.pass.passId === P1 && f.rows(SID, 'Litho Jobs').length === 2, c1b);
+  const oj = await call('getOpenJobs', []);
+  ok('pass: not listed with the old jobs', oj.ok && oj.result.length === 1 && oj.result[0].jobId === 'JOB-000001', oj);
+  const nf = await call('lithoPassScan', ['PASS-000099', 'SKD-000001', {}, 'Ann', 'op-nf']);
+  ok('scan: unknown pass refused', !nf.ok && /Pass not found/.test(nf.error), nf);
+
+  const a1 = await call('lithoPassScan', [P1, 'SKD-000001', {}, 'Ann', 'op-s1']);
+  ok('scan: the first scan asks for the Tested BW (and saves nothing)', a1.ok && a1.result.ask === 'testedBw' && String(a1.result.bw) === '75'
+    && skidRow(f, 'SKD-000001')['Status'] === 'Current' && txFor(f, 'SKD-000001').length === 0, a1);
+  const a1bad = await call('lithoPassScan', [P1, 'SKD-000001', { testedBw: 'abc' }, 'Ann', 'op-s1']);
+  ok('scan: Tested BW must be a number', !a1bad.ok && /Tested BW must be a number/.test(a1bad.error), a1bad);
+  const s1 = await call('lithoPassScan', [P1, 'SKD-000001', { testedBw: '74.8' }, 'Ann', 'op-s1']);
+  const k1 = skidRow(f, 'SKD-000001');
+  ok('scan: coated now, Pending, on the pass, for its customer', s1.ok && k1['Status'] === 'Pending' && k1['Job ID'] === P1 && Number(k1['Litho']) === 3
+    && k1['Customer'] === 'Acme Foods' && String(k1['Tested BW']) === '74.8' && k1['First Coated By'] === 'Ann', k1);
+  ok('scan: priced by its size at the highest #OUT', s1.ok && s1.result.group === '603X408,409,410,700,812' && s1.result.sub === '10-OUT' && s1.result.cost === 3
+    && !s1.result.unpriced && !s1.result.approved && s1.result.item === 'OUTSIDE SIZE COAT' && s1.result.customer === 'Acme Foods', s1.result);
+  const t1 = txFor(f, 'SKD-000001');
+  ok('scan: one coating row on the pass', t1.length === 1 && t1[0]['Job ID'] === P1 && t1[0]['Job Name'] === 'Acme Foods' && Number(t1[0]['Pass Total Cost']) === 3
+    && t1[0]['Chem Code'] === '51S28AA' && /Tested BW 74.8 entered/.test(t1[0]['Notes']) && t1[0]['Op ID'] === 'op-s1', t1);
+  const dup = await call('lithoPassScan', [P1, 'SKD-000001', { testedBw: '74.8' }, 'Ann', 'op-s1']);
+  ok('scan: a retry adds nothing', dup.ok && dup.result.duplicate && txFor(f, 'SKD-000001').length === 1 && Number(skidRow(f, 'SKD-000001')['Litho']) === 3, dup);
+  const again = await call('lithoPassScan', [P1, 'SKD-000001', {}, 'Ann', 'op-s1b']);
+  ok('scan: scanned twice -> already in the pass', again.ok && again.result.already && txFor(f, 'SKD-000001').length === 1, again);
+  const s2 = await call('lithoPassScan', [P1, 'SKD-000002', { testedBw: '81' }, 'Ann', 'op-s2']);
+  ok('scan: the Tested BW is taken once (the first one stays)', s2.ok && s2.result.testedBwKept && String(skidRow(f, 'SKD-000002')['Tested BW']) === '79.5' && s2.result.cost === 3, s2);
+  ok('scan: no Tested BW note when none was entered', !/Tested BW/.test(txFor(f, 'SKD-000002')[0]['Notes']), txFor(f, 'SKD-000002'));
+  const s3 = await call('lithoPassScan', [P1, 'SKD-000003', { testedBw: 70 }, 'Ann', 'op-s3']);
+  const k3 = skidRow(f, 'SKD-000003');
+  ok('scan: size not clear -> no price yet ($0, flagged)', s3.ok && s3.result.unpriced && s3.result.group === 'NEEDS SIZE' && s3.result.cost === 0
+    && Number(k3['Litho']) === 10 && k3['Status'] === 'Pending', [s3, k3]);
+  ok('scan: the $0 coating says why', /No price yet/.test(txFor(f, 'SKD-000003')[0]['Notes']), txFor(f, 'SKD-000003'));
+  const s5 = await call('lithoPassScan', [P1, 'SKD-000005', { testedBw: 80 }, 'Ann', 'op-s5']);
+  ok('scan: a Used ticket is refused', !s5.ok && /is Used/.test(s5.error), s5);
+  const s6 = await call('lithoPassScan', [P1, 'SKD-000006', { testedBw: 80 }, 'Ann', 'op-s6']);
+  ok('scan: a ticket waiting on an old job is refused', !s6.ok && /old job JOB-000001/.test(s6.error), s6);
+  const s7 = await call('lithoPassScan', [P1, 'SKD-000007', { testedBw: 90 }, 'Ann', 'op-s7']);
+  ok('scan: a diameter-only size prices too', s7.ok && s7.result.group === '211 Diameter' && s7.result.sub === '28-OUT' && s7.result.cost === 1.25, s7);
+  const l3 = await call('getLithoLine', [L3]);
+  ok('line: the running pass with its tickets, newest scan first', l3.ok && l3.result.pass.passId === P1 && l3.result.pass.tickets.length === 4
+    && l3.result.pass.tickets[0].skidId === 'SKD-000007' && l3.result.customers.join() === 'Acme Foods', l3);
+  ok('line: the ticket count is kept on the pass', String(passRow(f, P1)['Ticket Count']) === '4', passRow(f, P1));
+  const rv1 = await call('getLithoReview', []);
+  const rp1 = rv1.ok && rv1.result.passes[0];
+  ok('review: the pass is waiting (count, $0 ones, cost)', rv1.ok && rv1.result.passes.length === 1 && rp1.passId === P1 && rp1.count === 4 && rp1.waiting === 4
+    && rp1.unpriced === 1 && rp1.cost === 7.25 && rp1.line === L3 && rp1.customer === 'Acme Foods', rv1);
+  ok('review: old jobs still waiting are listed', rv1.ok && rv1.result.oldJobs.length === 1 && rv1.result.oldJobs[0].jobId === 'JOB-000001', rv1.result.oldJobs);
+
+  // Line 1 runs its own pass; a ticket for another customer asks first; Undo.
+  const c2 = await call('createLithoPass', [L1, { item: 'OUTSIDE CLEAR END ENAMEL', chemCode: '51S01AB' }, 'Bolt Co', 'Joe', 'op-pc2']);
+  const P2 = c2.ok && c2.result.pass.passId;
+  ok('pass: another line keeps its own pass running', c2.ok && P2 === 'PASS-000002' && passRow(f, P1)['Status'] === 'Running', c2);
+  const e4 = await call('lithoPassScan', [P2, 'SKD-000004', { testedBw: 65 }, 'Joe', 'op-s4']);
+  ok('scan: ends price by diameter', e4.ok && e4.result.group === '401 & 404 ENDS' && e4.result.sub === '' && e4.result.cost === 1.5 && skidRow(f, 'SKD-000004')['Customer'] === 'Bolt Co', e4);
+  const ask = await call('lithoPassScan', [P2, 'SKD-000001', {}, 'Joe', 'op-s8']);
+  ok('scan: a ticket for another customer asks first (and saves nothing)', ask.ok && ask.result.ask === 'customer' && ask.result.current === 'Acme Foods'
+    && ask.result.customer === 'Bolt Co' && txFor(f, 'SKD-000001').length === 1, ask);
+  const yes = await call('lithoPassScan', [P2, 'SKD-000001', { customerOk: true }, 'Joe', 'op-s8']);
+  const k1b = skidRow(f, 'SKD-000001');
+  ok('scan: changed to the new customer, a second coating added', yes.ok && k1b['Customer'] === 'Bolt Co' && Number(k1b['Litho']) === 5 && k1b['Job ID'] === P2
+    && k1b['Status'] === 'Pending' && String(k1b['Tested BW']) === '74.8' && yes.result.cost === 2, k1b);
+  const undo = await call('removeFromLithoPass', [P2, 'SKD-000001', 'Joe', 'op-u1']);
+  const k1c = skidRow(f, 'SKD-000001');
+  ok('undo: back to its first pass (litho, pass, customer)', undo.ok && Number(k1c['Litho']) === 3 && k1c['Job ID'] === P1 && k1c['Customer'] === 'Acme Foods'
+    && k1c['Status'] === 'Pending' && String(k1c['Tested BW']) === '74.8', k1c);
+  ok('undo: logged as a void of that coating', txFor(f, 'SKD-000001').filter((t) => t['Item'] === 'COATING REMOVED (VOID)').length === 1, txFor(f, 'SKD-000001'));
+  const undo2 = await call('removeFromLithoPass', [P2, 'SKD-000001', 'Joe', 'op-u1']);
+  ok('undo: a retry does nothing more', undo2.ok && undo2.result.duplicate && txFor(f, 'SKD-000001').length === 3, undo2);
+  const undo3 = await call('removeFromLithoPass', [P2, 'SKD-000001', 'Joe', 'op-u2']);
+  ok('undo: not in the pass any more', !undo3.ok && /not in this pass/.test(undo3.error), undo3);
+  ok('undo: the pass count goes back down', String(passRow(f, P2)['Ticket Count']) === '1', passRow(f, P2));
+  const yes2 = await call('lithoPassScan', [P2, 'SKD-000001', { customerOk: true }, 'Joe', 'op-s9']);
+  ok('scan: scanned into the second pass again', yes2.ok && Number(skidRow(f, 'SKD-000001')['Litho']) === 5 && skidRow(f, 'SKD-000001')['Job ID'] === P2, yes2);
+
+  // Approve: WIP once none of the ticket's passes is waiting.
+  const ap1 = await call('approveLithoPass', [P1, 'Alex', 'op-a1']);
+  ok('approve: tickets in no other waiting pass go to WIP', ap1.ok && ap1.result.tickets === 4 && ap1.result.wip === 3 && ap1.result.waitingElsewhere === 1, ap1);
+  ok('approve: WIP, stamped with who approved it', ['SKD-000002', 'SKD-000003', 'SKD-000007'].every((id) => skidRow(f, id)['Status'] === 'WIP' && skidRow(f, id)['Approved By'] === 'Alex'),
+    ['SKD-000002', 'SKD-000003', 'SKD-000007'].map((id) => skidRow(f, id)));
+  ok('approve: a ticket still in a waiting pass stays Pending', skidRow(f, 'SKD-000001')['Status'] === 'Pending', skidRow(f, 'SKD-000001'));
+  ok('approve: the pass row says who approved it', passRow(f, P1)['Approved By'] === 'Alex' && !!passRow(f, P1)['Approved At'], passRow(f, P1));
+  const apRows = () => f.rows(SID, 'Transactions').filter((t) => t['Item'] === 'PASS APPROVED');
+  ok('approve: one approval row per ticket', apRows().length === 4 && apRows().every((t) => t['Job ID'] === P1 && /^APPROVED#\d+:/.test(t['Notes']) && Number(t['Pass Total Cost']) === 0), apRows());
+  const ap1b = await call('approveLithoPass', [P1, 'Alex', 'op-a1']);
+  ok('approve: a retry adds nothing', ap1b.ok && apRows().length === 4, ap1b);
+  const rv2 = await call('getLithoReview', []);
+  ok('review: an approved pass leaves the list', rv2.ok && rv2.result.passes.map((p) => p.passId).join() === P2, rv2);
+  const ap2 = await call('approveLithoPass', [P2, 'Alex', 'op-a2']);
+  ok('approve: its last waiting pass sends it to WIP', ap2.ok && skidRow(f, 'SKD-000001')['Status'] === 'WIP' && skidRow(f, 'SKD-000004')['Status'] === 'WIP' && ap2.result.wip === 2, ap2);
+  const rv3 = await call('getLithoReview', []);
+  ok('review: nothing waiting', rv3.ok && rv3.result.passes.length === 0, rv3);
+  const card = await call('getTicketCard', ['SKD-000001']);
+  ok('card: both pass coatings live, approved', card.ok && card.result.coatings.length === 2 && card.result.coatings.every((c) => c.approved && /^PASS-/.test(c.jobId)), card.ok && card.result.coatings);
+
+  // A new pass ends the line's last; fix the pass and one ticket.
+  const c3 = await call('createLithoPass', [L3, { item: 'OUTSIDE SIZE COAT' }, 'Cora Bev', 'Ann', 'op-pc3']);
+  const P3 = c3.ok && c3.result.pass.passId;
+  ok('pass: a new pass ends the line\'s last one', c3.ok && P3 === 'PASS-000003' && passRow(f, P1)['Status'] === 'Ended' && passRow(f, P2)['Status'] === 'Running', c3);
+  const ended = await call('lithoPassScan', [P1, 'SKD-000008', { testedBw: 76 }, 'Ann', 'op-s10']);
+  ok('scan: not into a pass that ended', !ended.ok && /ended/.test(ended.error), ended);
+  const s11 = await call('lithoPassScan', [P3, 'SKD-000002', { customerOk: true }, 'Ann', 'op-s11']);
+  const s12 = await call('lithoPassScan', [P3, 'SKD-000007', { customerOk: true }, 'Ann', 'op-s12']);
+  ok('scan: an approved WIP ticket coated again waits for review again', s11.ok && s12.ok && skidRow(f, 'SKD-000002')['Status'] === 'Pending'
+    && Number(skidRow(f, 'SKD-000002')['Litho']) === 6 && Number(skidRow(f, 'SKD-000007')['Litho']) === 2.5, [s11, s12]);
+  const mw = await call('moveToWip', ['X Co', 'Alex', [{ group: '603X408,409,410,700,812', sub: '10-OUT', item: 'OUTSIDE SIZE COAT' }], ['SKD-000002'], 'op-mw1']);
+  ok('Move To WIP leaves a ticket waiting for Foreman Review alone', !mw.ok && /101 \(waiting for Foreman Review\)/.test(mw.error) && skidRow(f, 'SKD-000002')['Status'] === 'Pending', mw);
+  const me = await call('masterEdit', [[{ skidId: 'SKD-000002', status: 'WIP' }], 'Alex', 'op-me1']);
+  ok('Database edit leaves a ticket waiting for Foreman Review alone', !me.ok && /101 \(waiting for Foreman Review\)/.test(me.error) && skidRow(f, 'SKD-000002')['Status'] === 'Pending', me);
+  const fx1 = await call('fixLithoPass', [P3, { item: 'OUTSIDE CLEAR BODY VARNISH' }, 'Alex', 'op-f1']);
+  ok('fix: the pass coating changed (same size, its price)', fx1.ok && fx1.result.pass.item === 'OUTSIDE CLEAR BODY VARNISH' && fx1.result.pass.chemCode === '51S01AB'
+    && tkOf(fx1, 'SKD-000002').item === 'OUTSIDE CLEAR BODY VARNISH' && tkOf(fx1, 'SKD-000002').cost === 4 && Number(skidRow(f, 'SKD-000002')['Litho']) === 7, fx1);
+  ok('fix: no price for it on that size -> no price yet', tkOf(fx1, 'SKD-000007').unpriced && Number(skidRow(f, 'SKD-000007')['Litho']) === 1.25, fx1.ok && fx1.result.pass.tickets);
+  const t2 = txFor(f, 'SKD-000002');
+  ok('fix: logged as a change (void + the new coating, by who ran it)', t2.filter((t) => t['Item'] === 'COATING CHANGED (VOID)').length === 1
+    && t2.filter((t) => t['Item'] === 'OUTSIDE CLEAR BODY VARNISH' && t['Operator'] === 'Ann' && t['Job ID'] === P3).length === 1, t2);
+  ok('fix: the pass row has the new coating', passRow(f, P3)['Coatings'] === 'OUTSIDE CLEAR BODY VARNISH (51S01AB)', passRow(f, P3));
+  const n2 = f.rows(SID, 'Transactions').length;
+  const fx1b = await call('fixLithoPass', [P3, { item: 'OUTSIDE CLEAR BODY VARNISH' }, 'Alex', 'op-f1']);
+  ok('fix: a retry changes nothing', fx1b.ok && f.rows(SID, 'Transactions').length === n2 && Number(skidRow(f, 'SKD-000002')['Litho']) === 7, fx1b);
+  const fx2 = await call('fixLithoPass', [P3, { customer: 'Cora Beverages' }, 'Alex', 'op-f2']);
+  ok('fix: the customer changed on the pass and its tickets', fx2.ok && fx2.result.pass.customer === 'Cora Beverages' && passRow(f, P3)['Description'] === 'Cora Beverages'
+    && skidRow(f, 'SKD-000002')['Customer'] === 'Cora Beverages' && skidRow(f, 'SKD-000007')['Customer'] === 'Cora Beverages', fx2);
+  const fx2b = await call('fixLithoPass', [P3, { customer: 'GP' }, 'Alex', 'op-f2b']);
+  ok('fix: not to G/P', !fx2b.ok && /not G\/P/.test(fx2b.error), fx2b);
+  const fx3 = await call('fixLithoPassTicket', [P3, 'SKD-000007', { group: '603X408,409,410,700,812', sub: '10-OUT' }, 'Alex', 'op-f3']);
+  ok('fix ticket: its size, priced again', fx3.ok && tkOf(fx3, 'SKD-000007').cost === 4 && !tkOf(fx3, 'SKD-000007').unpriced && Number(skidRow(f, 'SKD-000007')['Litho']) === 5.25, fx3);
+  const fx4 = await call('fixLithoPassTicket', [P3, 'SKD-000007', { group: '401 & 404 ENDS', sub: '' }, 'Alex', 'op-f4']);
+  ok('fix ticket: no price on that size -> refused', !fx4.ok && /No price for/.test(fx4.error), fx4);
+  const fx5 = await call('fixLithoPassTicket', [P3, 'SKD-000007', { testedBw: '91', customer: 'Dell Foods' }, 'Alex', 'op-f5']);
+  ok('fix ticket: Tested BW and customer', fx5.ok && String(skidRow(f, 'SKD-000007')['Tested BW']) === '91' && skidRow(f, 'SKD-000007')['Customer'] === 'Dell Foods', fx5);
+  const fx6 = await call('fixLithoPassTicket', [P3, 'SKD-000007', { customer: 'g.p.' }, 'Alex', 'op-f6']);
+  ok('fix ticket: not to G/P', !fx6.ok && /not G\/P/.test(fx6.error), fx6);
+  const all = await call('getAllTickets', []);
+  const at2 = all.ok && all.result.filter((t) => t.skidId === 'SKD-000002')[0];
+  ok('ticket list: carries its customer and pass', at2 && at2.customer === 'Cora Beverages' && at2.jobId === P3, at2);
+  const g1 = await call('approveJob', [P3, 'Alex', 'op-g1']);
+  ok('old job screens refuse a pass', !g1.ok && /litho pass/.test(g1.error), g1);
+  const g2 = await call('jobAddTicket', [P3, 'SKD-000008', '', false, '', 'Ann', 'op-g2']);
+  ok('old job add refuses a pass', !g2.ok && /litho pass/.test(g2.error), g2);
+
+  // Undo of a ticket's only coating: back to Current, and its Tested BW is asked again.
+  const c4 = await call('createLithoPass', [L1, { item: 'WAX ONLY' }, 'cora BEVERAGES', 'Joe', 'op-pc4']);
+  const P4 = c4.ok && c4.result.pass.passId;
+  ok('pass: a known customer keeps its spelling', c4.ok && c4.result.pass.customer === 'Cora Beverages' && passRow(f, P2)['Status'] === 'Ended'
+    && c4.result.customers.filter((x) => /cora bev/i.test(x)).length === 1, c4);
+  const w8 = await call('lithoPassScan', [P4, 'SKD-000008', { testedBw: 76 }, 'Joe', 'op-s13']);
+  ok('scan: a flat-rate coating prices on any size', w8.ok && w8.result.group === 'Specialty / Low Volume / Setup' && w8.result.cost === 7, w8);
+  const u8 = await call('removeFromLithoPass', [P4, 'SKD-000008', 'Joe', 'op-u3']);
+  const k8 = skidRow(f, 'SKD-000008');
+  ok('undo: its only coating -> back to Current, as if never scanned', u8.ok && u8.result.status === 'Current' && k8['Status'] === 'Current' && !k8['Litho'] && !k8['Job ID']
+    && !k8['Customer'] && !k8['First Coated At'], k8);
+  ok('undo: the Tested BW that scan entered goes too', !k8['Tested BW'], k8);
+  const again8 = await call('lithoPassScan', [P4, 'SKD-000008', {}, 'Joe', 'op-s14']);
+  ok('undo: the next scan asks for the Tested BW again', again8.ok && again8.result.ask === 'testedBw', again8);
+  const r3 = await call('removeFromLithoPass', [P1, 'SKD-000003', 'Alex', 'op-u4']);
+  const k3b = skidRow(f, 'SKD-000003');
+  ok('remove: litho from before the app keeps it WIP', r3.ok && k3b['Status'] === 'WIP' && Number(k3b['Litho']) === 10 && !k3b['Job ID'] && !k3b['Customer'], k3b);
+  const det = await call('getLithoPassDetail', [P1]);
+  ok('detail: the removed ticket is gone from the pass', det.ok && det.result.pass.tickets.length === 3 && !det.result.pass.tickets.some((t) => t.skidId === 'SKD-000003')
+    && det.result.customers.indexOf('Acme Foods') !== -1, det);
+}
+
+// P2. Retries after a failure part-way: scan, approve and fix finish without doing anything twice.
+{ const f = freshPasses();
+  const c = await call('createLithoPass', ['Litho Line 3', { item: 'OUTSIDE SIZE COAT' }, 'Acme Foods', 'Ann', 'op-h1']);
+  const P = c.ok && c.result.pass.passId;
+  f.faults.push({ match: isTxAppend, mode: 'before', status: 503, times: 50 });
+  const r1 = await call('lithoPassScan', [P, 'SKD-000001', { testedBw: 75 }, 'Ann', 'op-h2']);
+  ok('scan retry: attempt 1 fails at the log', !r1.ok, r1);
+  ok('scan retry: the ticket was changed once', Number(skidRow(f, 'SKD-000001')['Litho']) === 3 && skidRow(f, 'SKD-000001')['Last Op ID'] === 'op-h2', skidRow(f, 'SKD-000001'));
+  f.faults.length = 0;
+  const r2 = await call('lithoPassScan', [P, 'SKD-000001', { testedBw: 75 }, 'Ann', 'op-h2']);
+  ok('scan retry: finishes without charging twice', r2.ok && Number(skidRow(f, 'SKD-000001')['Litho']) === 3 && txFor(f, 'SKD-000001').length === 1
+    && /Tested BW 75 entered/.test(txFor(f, 'SKD-000001')[0]['Notes']), [r2, txFor(f, 'SKD-000001')]);
+  await call('lithoPassScan', [P, 'SKD-000002', {}, 'Ann', 'op-h3']);
+  f.faults.push({ match: isMasterStamp, mode: 'before', status: 503, times: 50 });
+  const a1 = await call('approveLithoPass', [P, 'Alex', 'op-h4']);
+  ok('approve retry: attempt 1 fails after the log', !a1.ok, a1);
+  f.faults.length = 0;
+  const a2 = await call('approveLithoPass', [P, 'Alex', 'op-h4']);
+  ok('approve retry: finishes, one approval row each', a2.ok && f.rows(SID, 'Transactions').filter((t) => t['Item'] === 'PASS APPROVED').length === 2
+    && skidRow(f, 'SKD-000001')['Status'] === 'WIP' && skidRow(f, 'SKD-000002')['Status'] === 'WIP', a2);
+  const c2 = await call('createLithoPass', ['Litho Line 3', { item: 'OUTSIDE SIZE COAT' }, 'Bolt Co', 'Ann', 'op-h5']);
+  const P2 = c2.ok && c2.result.pass.passId;
+  await call('lithoPassScan', [P2, 'SKD-000001', { customerOk: true }, 'Ann', 'op-h6']);
+  ok('fix retry: set up', Number(skidRow(f, 'SKD-000001')['Litho']) === 6, skidRow(f, 'SKD-000001'));
+  f.faults.push({ match: isTxAppend, mode: 'before', status: 503, times: 50 });
+  const x1 = await call('fixLithoPass', [P2, { item: 'OUTSIDE CLEAR BODY VARNISH' }, 'Alex', 'op-h7']);
+  ok('fix retry: attempt 1 fails at the log', !x1.ok && Number(skidRow(f, 'SKD-000001')['Litho']) === 7, [x1, skidRow(f, 'SKD-000001')['Litho']]);
+  f.faults.length = 0;
+  const x2 = await call('fixLithoPass', [P2, { item: 'OUTSIDE CLEAR BODY VARNISH' }, 'Alex', 'op-h7']);
+  ok('fix retry: finishes without charging twice', x2.ok && Number(skidRow(f, 'SKD-000001')['Litho']) === 7
+    && txFor(f, 'SKD-000001').filter((t) => t['Item'] === 'COATING CHANGED (VOID)').length === 1 && tkOf(x2, 'SKD-000001').cost === 4, [x2, txFor(f, 'SKD-000001')]);
+  const x3 = await call('fixLithoPass', [P2, { item: 'OUTSIDE CLEAR BODY VARNISH' }, 'Alex', 'op-h7']);
+  ok('fix retry: a third try changes nothing', x3.ok && Number(skidRow(f, 'SKD-000001')['Litho']) === 7 && txFor(f, 'SKD-000001').filter((t) => t['Item'] === 'COATING CHANGED (VOID)').length === 1, x3);
+}
+
+// P3. The ticket card's Change / Remove on a pass coating keep the pass right.
+{ const f = freshPasses();
+  const c = await call('createLithoPass', ['Litho Line 3', { item: 'OUTSIDE SIZE COAT' }, 'Acme Foods', 'Ann', 'op-k1']);
+  const P = c.ok && c.result.pass.passId;
+  await call('lithoPassScan', [P, 'SKD-000001', { testedBw: 75 }, 'Ann', 'op-k2']);
+  await call('lithoPassScan', [P, 'SKD-000002', {}, 'Ann', 'op-k3']);
+  await call('approveLithoPass', [P, 'Alex', 'op-k4']);
+  const c2 = await call('createLithoPass', ['Litho Line 3', { item: 'OUTSIDE SIZE COAT' }, 'Bolt Co', 'Ann', 'op-k5']);
+  const P2 = c2.ok && c2.result.pass.passId;
+  await call('lithoPassScan', [P2, 'SKD-000001', { customerOk: true }, 'Ann', 'op-k6']);
+  const card = await call('getTicketCard', ['SKD-000001']);
+  const p1coat = card.ok && card.result.coatings.filter((x) => x.jobId === P)[0];
+  ok('card: set up (approved in the first pass, waiting in the second)', p1coat && p1coat.approved && skidRow(f, 'SKD-000001')['Status'] === 'Pending' && skidRow(f, 'SKD-000001')['Job ID'] === P2, card);
+  const ed = await call('editTicketCoating', ['SKD-000001', p1coat.passNumber, '603X408,409,410,700,812', '10-OUT', 'OUTSIDE CLEAR BODY VARNISH', 'Alex', 'op-k7']);
+  const after = (ed.ok && ed.result.coatings) || [];
+  ok('card change: the coating stays in its own pass, still approved', ed.ok && after.some((x) => x.jobId === P && x.item === 'OUTSIDE CLEAR BODY VARNISH' && x.approved && x.cost === 4)
+    && after.some((x) => x.jobId === P2 && !x.approved) && Number(skidRow(f, 'SKD-000001')['Litho']) === 7, after);
+  ok('card change: the ticket still waits for its other pass', skidRow(f, 'SKD-000001')['Status'] === 'Pending' && skidRow(f, 'SKD-000001')['Job ID'] === P2, skidRow(f, 'SKD-000001'));
+  const ed2 = await call('editTicketCoating', ['SKD-000001', p1coat.passNumber, '603X408,409,410,700,812', '10-OUT', 'OUTSIDE CLEAR BODY VARNISH', 'Alex', 'op-k7']);
+  ok('card change: a retry adds nothing', ed2.ok && ed2.result.duplicate && f.rows(SID, 'Transactions').filter((t) => t['Item'] === 'PASS APPROVED' && /corrected/.test(t['Notes'])).length === 1, ed2);
+  const p2coat = after.filter((x) => x.jobId === P2)[0] || {};
+  const rm = await call('removeTicketCoating', ['SKD-000001', p2coat.passNumber, 'Alex', 'op-k8']);
+  const k1 = skidRow(f, 'SKD-000001');
+  ok('card remove: out of the pass, WIP again, its customer back', rm.ok && k1['Status'] === 'WIP' && k1['Job ID'] === P && k1['Customer'] === 'Acme Foods' && Number(k1['Litho']) === 4, [rm, k1]);
+  ok('card remove: the pass count follows', String(passRow(f, P2)['Ticket Count']) === '0', passRow(f, P2));
+  const rv = await call('getLithoReview', []);
+  ok('card: nothing left waiting in Foreman Review', rv.ok && rv.result.passes.length === 0, rv);
 }
 
 console.log((fail ? '✗' : '✓') + ' worker_test: ' + pass + ' passed, ' + fail + ' failed');
