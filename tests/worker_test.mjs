@@ -2392,5 +2392,19 @@ const tkOf = (r, id) => (r && r.result && r.result.pass ? r.result.pass.tickets.
   ok('print: the ticket customer can still be fixed', fixCust.ok && skidRow(f, 'SKD-000001')['Customer'] === 'Bolt Co', fixCust);
 }
 
+
+// P5. 2 colors, then 1, then 1: the ticket ends at TWO COLOR - FOUR, each pass adding the difference.
+{ const f = freshPasses();
+  const SZ = '603X408,409,410,700,812', costs = [];
+  for (const [i, colors] of [['Red', 'Blue'], ['Green'], ['Gold']].entries()) {
+    const c = await call('createLithoPass', ['Litho Line 3', { group: SZ, sub: '10-OUT', item: 'LITHO PRINT TWO COLOR', colors: [].concat(colors) }, 'Acme Foods', 'Ann', 'op-q' + i]);
+    const s = await call('lithoPassScan', [c.result.pass.passId, 'SKD-000008', { testedBw: 75 }, 'Ann', 'op-qs' + i]);
+    const tx = f.rows(SID, 'Transactions').filter((t) => t['Job ID'] === c.result.pass.passId)[0] || {};
+    costs.push([tx['Item'], Number(tx['Pass Total Cost']), Number(skidRow(f, 'SKD-000008')['Litho']), s.ok]);
+  }
+  ok('print 2+1+1: TWO (20.5), then THREE (+9.5), then FOUR (+16.32) = 46.32', JSON.stringify(costs) === JSON.stringify([
+    ['LITHO PRINT TWO COLOR - TWO', 20.5, 20.5, true], ['LITHO PRINT TWO COLOR - THREE', 9.5, 30, true], ['LITHO PRINT TWO COLOR - FOUR', 16.32, 46.32, true]]), costs);
+}
+
 console.log((fail ? '✗' : '✓') + ' worker_test: ' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

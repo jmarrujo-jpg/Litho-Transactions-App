@@ -2726,6 +2726,10 @@ const noErrors = (calls) => ok('no page errors', !calls.some((c) => c.fn === '__
   const opts = (sel) => page.$$eval(sel + ' option', (os) => os.filter((o) => o.value !== '').map((o) => o.textContent));
   ok('size comes first: the sizes, not the add-on group', JSON.stringify(await opts('#llSize')) === JSON.stringify([SZ, '401 & 404 ENDS']) && !(await page.$('#llItem')), await opts('#llSize'));
   await page.selectOption('#llSize', SZ); await page.waitForTimeout(80);
+  ok('the order is size, customer, then coating', await page.evaluate(() => {
+    const a = document.getElementById('llSub'), b = document.getElementById('llCust'), c = document.getElementById('llChem');
+    return !!(a.compareDocumentPosition(b) & 4) && !!(b.compareDocumentPosition(c) & 4);
+  }));
   ok('#OUT defaults to the most', (await page.$eval('#llSub', (el) => el.value)) === '10-OUT');
   let items = await opts('#llItem');
   ok('the coatings for that size, the add-ons, and one LITHO PRINT choice', items.join('|') === 'OUTSIDE SIZE COAT|OUTSIDE CLEAR BODY VARNISH|OUTSIDE CLEAR END ENAMEL|WAX ONLY (add-on)|LITHO PRINT (1 or 2 colors)', items);

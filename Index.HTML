@@ -238,7 +238,7 @@
     <div class="dept" id="deptLabel"></div>
     <div class="header-right">
       <button id="backBtn" style="display:none">&larr; Back</button>
-      <span class="version" id="appVersion">v1.120.0</span>
+      <span class="version" id="appVersion">v1.121.0</span>
     </div>
   </header>
   <div class="tabbar" id="tabbar">
@@ -9674,6 +9674,14 @@
     html += step(1, 'Size', 'Tamaño', 8) + selectField('llSize', L('Size', 'Tamaño'), sizes, n.group);
     var subs = n.group ? rateSubs(n.group).filter(function (x) { return x !== ''; }) : [];
     if (subs.length) html += selectField('llSub', '#OUT', subs, n.sub);
+    html += step(2, 'Customer', 'Cliente') +
+      (custs.length ? '<div class="sub" style="margin-bottom:6px">' + esc(L('Tap a recent one, or type a new one.', 'Toque uno reciente, o escriba uno nuevo.')) + '</div>' +
+        '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px">' + custs.map(function (c) {
+          return '<button class="btn' + (cleanCustomer(n.customer).toLowerCase() === c.toLowerCase() ? '' : ' secondary') + '" data-llcust="' + esc(c) + '">' + esc(c) + '</button>';
+        }).join('') + '</div>' : '') +
+      '<div class="field"><label>' + esc(L('Customer', 'Cliente')) + '</label>' +
+        '<input id="llCust" list="llCustList" autocomplete="off" value="' + esc(n.customer || '') + '" placeholder="' + esc(L('Customer name (not G/P)', 'Nombre del cliente (no G/P)')) + '">' +
+        '<datalist id="llCustList">' + (d.customers || []).map(function (c) { return '<option value="' + esc(c) + '">'; }).join('') + '</datalist></div>';
     if (n.group) {
       var list = llCoatList(n.group, n.sub), codes = [];
       list.forEach(function (c) { if (c.chemCode && codes.indexOf(c.chemCode) === -1) codes.push(c.chemCode); });
@@ -9683,21 +9691,13 @@
       });
       var selIx = -1;
       list.forEach(function (c, i) { if (c.item === n.item && c.chemCode === n.chemCode) selIx = i; });
-      html += step(2, 'Coating', 'Recubrimiento') +
+      html += step(3, 'Coating', 'Recubrimiento') +
         '<div class="sub" style="margin-bottom:6px">' + esc(L('Pick the chem code or the coating — the other fills in.', 'Escoja el código químico o el recubrimiento — el otro se llena solo.')) + '</div>' +
         selectField('llChem', L('Chem code', 'Código químico'), codes, n.chemCode) +
         selectField('llItem', L('Coating', 'Recubrimiento'), opts, selIx === -1 ? '' : selIx);
       if (isPrintItem(n.item)) html += llColorsHtml(n, d);
     }
-    html += step(isPrintItem(n.item) ? 4 : 3, 'Customer', 'Cliente') +
-      (custs.length ? '<div class="sub" style="margin-bottom:6px">' + esc(L('Tap a recent one, or type a new one.', 'Toque uno reciente, o escriba uno nuevo.')) + '</div>' +
-        '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px">' + custs.map(function (c) {
-          return '<button class="btn' + (cleanCustomer(n.customer).toLowerCase() === c.toLowerCase() ? '' : ' secondary') + '" data-llcust="' + esc(c) + '">' + esc(c) + '</button>';
-        }).join('') + '</div>' : '') +
-      '<div class="field"><label>' + esc(L('Customer', 'Cliente')) + '</label>' +
-        '<input id="llCust" list="llCustList" autocomplete="off" value="' + esc(n.customer || '') + '" placeholder="' + esc(L('Customer name (not G/P)', 'Nombre del cliente (no G/P)')) + '">' +
-        '<datalist id="llCustList">' + (d.customers || []).map(function (c) { return '<option value="' + esc(c) + '">'; }).join('') + '</datalist></div>' +
-      '<div class="row" style="margin-top:12px">' +
+    html += '<div class="row" style="margin-top:12px">' +
         '<button class="btn secondary" id="llNewCancel" style="flex:1">' + esc(L('Cancel', 'Cancelar')) + '</button>' +
         '<button class="btn success" id="llNewStart" style="flex:2">' + esc(L('Start pass', 'Empezar pase')) + '</button>' +
       '</div></div>';
@@ -9708,7 +9708,7 @@
     var picked = n.colors || [], full = picked.length >= 2;
     var has = function (c) { return picked.some(function (x) { return x.toLowerCase() === c.toLowerCase(); }); };
     var recent = (d.colors || []).filter(function (c) { return !has(c); }).slice(0, 12);
-    var html = '<h3 style="font-size:16px;margin:16px 0 6px">3. ' + esc(L('Colors in this pass (1 or 2)', 'Colores en este pase (1 o 2)')) + '</h3>';
+    var html = '<h3 style="font-size:16px;margin:16px 0 6px">4. ' + esc(L('Colors in this pass (1 or 2)', 'Colores en este pase (1 o 2)')) + '</h3>';
     html += '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px">' + (picked.length ? picked.map(function (c, i) {
       return '<button class="btn" data-llcolorx="' + i + '">✓ ' + esc(c) + ' ✕</button>';
     }).join('') : '<div class="sub">' + esc(L('No color picked yet.', 'Ningún color todavía.')) + '</div>') + '</div>';
