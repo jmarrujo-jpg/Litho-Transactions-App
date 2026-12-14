@@ -2238,15 +2238,66 @@ function passCustomers(passRows) {
   });
   return out;
 }
+// Every color a print pass was run with, newest first (the line's quick picks).
+function passColorsOf(passRows) {
+  const out = [], seen = {};
+  passRows.slice().sort(newestPassFirst).forEach((p) => passCoatingOf(p).colors.forEach((c) => { const k = c.toLowerCase(); if (!seen[k]) { seen[k] = 1; out.push(c); } }));
+  return out;
+}
 function passCoatingOf(p) {
   let j = []; try { j = JSON.parse(p['Coatings JSON'] || '[]') || []; } catch (e) { j = []; }
   const c = j[0] || {};
-  return { item: String(c.item || '').trim(), chemCode: String(c.chemCode || '').trim() };
+  return { item: String(c.item || '').trim(), chemCode: String(c.chemCode || '').trim(), group: String(c.group || '').trim(), sub: String(c.sub || '').trim(),
+    colors: Array.isArray(c.colors) ? c.colors.map((x) => String(x || '').trim()).filter(Boolean) : [] };
+}
+// How a pass's coating reads on the sheet: "ITEM (CHEM) on SIZE #OUT — colors".
+function passCoatingText(c) {
+  return c.item + (c.chemCode ? ' (' + c.chemCode + ')' : '') + (c.group ? ' on ' + c.group + (c.sub ? ' ' + c.sub : '') : '') +
+    (c.colors && c.colors.length ? ' — ' + c.colors.join(', ') : '');
+}
+// Litho print: the press prints up to 2 colors a pass. A ticket is charged by the colors it has in
+// all: "LITHO PRINT TWO COLOR - THREE" for 3. A pass that adds colors adds the difference.
+const PRINT_ITEM = 'LITHO PRINT TWO COLOR';
+const PRINT_WORDS = ['', 'ONE', 'TWO', 'THREE', 'FOUR', 'FIVE', 'SIX'];
+const PRINT_MAX = 6, PRINT_PER_PASS = 2;
+function printItemFor(n) { return PRINT_ITEM + ' - ' + PRINT_WORDS[n]; }
+function printCountOf(item) {
+  const m = /^LITHO PRINT TWO COLOR - ([A-Z]+)$/.exec(String(item || '').trim().toUpperCase());
+  return m ? Math.max(0, PRINT_WORDS.indexOf(m[1])) : 0;
+}
+function printFlat(rateRows, n) {
+  const want = printItemFor(n);
+  return rateRows.filter((r) => String(r['Group'] || '').trim() === ADDON_SOURCE_GROUP && String(r['Item'] || '').trim() === want)[0] || null;
+}
+// The colors a pass is for: 1 or 2 names, cleaned.
+function colorsIn(v) {
+  const out = [];
+  (Array.isArray(v) ? v : []).forEach((x) => { const c = String(x == null ? '' : x).replace(/\s+/g, ' ').trim(); if (c && out.map((y) => y.toLowerCase()).indexOf(c.toLowerCase()) === -1) out.push(c); });
+  if (!out.length) throw new Error('Pick the color for this print pass.');
+  if (out.length > PRINT_PER_PASS) throw new Error('A print pass has at most ' + PRINT_PER_PASS + ' colors.');
+  if (out.some((c) => c.length > 40)) throw new Error('That color name is too long.');
+  return out;
+}
+// A ticket's coat from this pass: a print by the colors it will have in all; else the pass's size /
+// #OUT; else (passes from before sizes) its End Use. null = no price yet.
+function passCoatFor(rateRows, pc, o, coats, ticket) {
+  if (pc.item === PRINT_ITEM) {
+    const had = coats.reduce((n, c) => Math.max(n, printCountOf(c.item)), 0);
+    const total = had + pc.colors.length;
+    if (total > PRINT_MAX) throw new Error('Ticket ' + ticket + ' already has ' + had + ' color(s) — ' + total + ' is more than the rate table goes (' + PRINT_MAX + ').');
+    const now = printFlat(rateRows, total), before = had ? printFlat(rateRows, had) : null;
+    if (!now) throw new Error('There is no ' + printItemFor(total) + ' in the Litho Rate Table.');
+    const a = rateRowOut(now, pc.group || ADDON_SOURCE_GROUP, pc.group ? pc.sub : ''), b = before ? rateRowOut(before, '', '') : { appCost: 0, lineCost: 0, totalCost: 0 };
+    return Object.assign(a, { appCost: round2(a.appCost - b.appCost), lineCost: round2(a.lineCost - b.lineCost), totalCost: round2(a.totalCost - b.totalCost),
+      note: 'Colors: ' + pc.colors.join(', ') + ' (' + total + ' in all' + (had ? ', was ' + had : '') + ')' });
+  }
+  if (pc.group) return priceOnSize(rateRows, pc.group, pc.sub, pc.item);
+  return passPrice(rateRows, o['End Use'], pc.item);
 }
 function passOut(p) {
   const c = passCoatingOf(p);
   return { passId: String(p['Job ID'] || '').trim(), line: String(p['Line'] || '').trim(), customer: cleanCustomer(p['Description']),
-    item: c.item, chemCode: c.chemCode, createdAt: String(p['Created At'] || ''), date: toYMD(p['Created At']),
+    item: c.item, chemCode: c.chemCode, group: c.group, sub: c.sub, colors: c.colors, createdAt: String(p['Created At'] || ''), date: toYMD(p['Created At']),
     createdBy: p['Created By'] || '', status: String(p['Status'] || '').trim() || PASS_RUNNING };
 }
 function jobMap(rows) { const m = {}; rows.forEach((j) => { if (j['Job ID']) m[String(j['Job ID']).trim()] = j; }); return m; }
@@ -2399,7 +2450,7 @@ async function getLithoLine(sheets, line) {
   const jobs = await readObjects(sheets, JOBS);
   const passRows = passRowsOf(jobs.rows);
   const running = passRows.filter((p) => String(p['Line'] || '').trim() === line && String(p['Status'] || '').trim() === PASS_RUNNING).sort(newestPassFirst)[0];
-  return { line, pass: running ? await passWithTickets(sheets, running, jobs.rows) : null, customers: passCustomers(passRows) };
+  return { line, pass: running ? await passWithTickets(sheets, running, jobs.rows) : null, customers: passCustomers(passRows), colors: passColorsOf(passRows) };
 }
 async function getLithoPassDetail(sheets, passId) {
   const jobs = await readObjects(sheets, JOBS);
@@ -2432,16 +2483,36 @@ async function getLithoReview(sheets) {
 // ---- The line ----
 // Start a pass on the line: its coating ({item, chemCode} from the rate table) and the customer.
 // The line's last pass ends. Retry-safe: the row carries the opId, so a retry hands back the pass.
+// What the line picked for a pass: {group, sub, item, chemCode, colors?}. The size and #OUT must be
+// in the rate table; the coating must be priced on that size, or be an add-on. A print pass is
+// item LITHO PRINT TWO COLOR with 1 or 2 colors. (Size can be left out: priced by End Use.)
+async function passCoatingIn(sheets, coating) {
+  coating = coating || {};
+  const item = String(coating.item || '').trim().toUpperCase() === PRINT_ITEM ? PRINT_ITEM : String(coating.item || '').trim();
+  if (!item) throw new Error('Pick the coating.');
+  const group = String(coating.group || '').trim(), sub = String(coating.sub || '').trim();
+  const rates = (await readObjects(sheets, RATE)).rows;
+  const g = (r) => String(r['Group'] || '').trim(), sb = (r) => String(r['Sub-Variant'] || '').trim(), it = (r) => String(r['Item'] || '').trim();
+  if (group) {
+    if (!rates.some((r) => g(r) === group)) throw new Error('There is no size ' + group + ' in the Litho Rate Table.');
+    if (sub && !rates.some((r) => g(r) === group && sb(r) === sub)) throw new Error('There is no ' + sub + ' for ' + group + ' in the Litho Rate Table.');
+  }
+  if (item === PRINT_ITEM) {
+    if (!printFlat(rates, 1)) throw new Error('There is no ' + printItemFor(1) + ' in the Litho Rate Table.');
+    return { group, sub, item, chemCode: String(coating.chemCode || '').trim(), colors: colorsIn(coating.colors) };
+  }
+  const onSize = group ? rates.filter((r) => g(r) === group && sb(r) === sub && it(r) === item)[0] : null;
+  const flat = ADDON_ITEM_NAMES.indexOf(item) !== -1 ? rates.filter((r) => g(r) === ADDON_SOURCE_GROUP && it(r) === item)[0] : null;
+  const any = rates.filter((r) => it(r) === item && g(r))[0];
+  const rateRow = group ? (onSize || flat) : any;
+  if (!rateRow) throw new Error(group ? item + ' has no price on ' + group + ' ' + sub + ' in the Litho Rate Table.' : 'There is no coating called ' + item + ' in the Litho Rate Table.');
+  return { group, sub, item, chemCode: String(coating.chemCode || '').trim() || String(rateRow['Chem Code'] || '').trim(), colors: [] };
+}
 async function createLithoPass(sheets, line, coating, customer, operator, opId) {
   line = lithoLineIn(line);
   operator = String(operator || '').trim();
   if (!operator) throw new Error('Pick your name first.');
-  const item = String((coating && coating.item) || '').trim();
-  if (!item) throw new Error('Pick the coating.');
-  const rates = (await readObjects(sheets, RATE)).rows;
-  const rateRow = rates.filter((r) => String(r['Item'] || '').trim() === item && String(r['Group'] || '').trim())[0];
-  if (!rateRow) throw new Error('There is no coating called ' + item + ' in the Litho Rate Table.');
-  const chemCode = String((coating && coating.chemCode) || '').trim() || String(rateRow['Chem Code'] || '').trim();
+  const pc = await passCoatingIn(sheets, coating);
   const jobs = await passJobsTab(sheets, ['Kind', 'Line', 'Op ID']);
   const passRows = passRowsOf(jobs.rows);
   if (opId && passRows.some((p) => String(p['Op ID'] || '').trim() === String(opId).trim())) return getLithoLine(sheets, line);
@@ -2454,7 +2525,7 @@ async function createLithoPass(sheets, line, coating, customer, operator, opId) 
   const passId = fmtId(PASS_PREFIX, maxIdNumber(jobs.rows, 'Job ID', PASS_PREFIX) + 1);
   await appendRowObj(sheets, JOBS, jobs.headers, {
     'Job ID': passId, 'Kind': PASS_KIND, 'Line': line, 'Created At': nowStamp(), 'Created By': operator, 'Description': customer,
-    'Coatings': item + (chemCode ? ' (' + chemCode + ')' : ''), 'Coatings JSON': JSON.stringify([{ item, chemCode }]),
+    'Coatings': passCoatingText(pc), 'Coatings JSON': JSON.stringify([pc]),
     'Ticket Count': 0, 'Status': PASS_RUNNING, 'Notes': '', 'Op ID': opId || '',
   });
   return getLithoLine(sheets, line);
@@ -2498,12 +2569,13 @@ async function lithoPassScan(sheets, passId, skidId, opts, operator, opId) {
   // A ticket already for another customer only changes when the line says so.
   const was = customerOfSkid(o, coats, jobsById);
   if (!resumed && was && !sameCustomer(was, customer) && !isGenericCustomer(was) && !opts.customerOk) return { ask: 'customer', skidId, ticket, current: was, customer };
-  const price = passPrice((await readObjects(sheets, RATE)).rows, o['End Use'], pc.item);
+  const price = passCoatFor((await readObjects(sheets, RATE)).rows, pc, o, coats, ticket);
   const n = price || unpricedCoat(pc.item, pc.chemCode);
+  const coatItem = pc.item === PRINT_ITEM ? n.item : pc.item;
   const chem = pc.chemCode || n.chemCode || '';
   const after = resumed ? num(o['Litho']) : round2(num(o['Litho']) + n.totalCost);
   const ts = nowStamp();
-  const coat = { passNumber: maxPassOf(hist) + 1, group: n.group, sub: n.sub, item: pc.item, chemCode: chem, cost: n.totalCost,
+  const coat = { passNumber: maxPassOf(hist) + 1, group: n.group, sub: n.sub, item: coatItem, chemCode: chem, cost: n.totalCost,
     jobId: passId, jobName: customer, approved: false, at: ts, by: operator };
   if (!resumed) {
     let headers = master.headers;
@@ -2517,9 +2589,10 @@ async function lithoPassScan(sheets, passId, skidId, opts, operator, opId) {
   }
   const notes = [];
   if (!price) notes.push('No price yet: the size isn\'t clear from End Use "' + String(o['End Use'] || '') + '"');
+  if (price && price.note) notes.push(price.note);
   const curTested = String(o['Tested BW'] == null ? '' : o['Tested BW']).trim();
   if (tested !== null && (resumed ? String(tested) === curTested : !hadTested)) notes.push('Tested BW ' + tested + ' entered at this scan');
-  await logCoatingTx(sheets, { skidId, ticket, passNumber: coat.passNumber, operator, group: n.group, sub: n.sub, item: pc.item,
+  await logCoatingTx(sheets, { skidId, ticket, passNumber: coat.passNumber, operator, group: n.group, sub: n.sub, item: coatItem,
     match: { chemCode: chem, appCost: n.appCost, lineCost: n.lineCost, totalCost: n.totalCost }, runningTotal: after,
     notes: notes.join('. '), jobName: customer, jobId: passId }, opId);
   const o2 = Object.assign({}, o, { 'Status': STATUS.PENDING, 'Litho': after, 'Customer': customer, 'Tested BW': hadTested ? o['Tested BW'] : tested });
@@ -2545,6 +2618,9 @@ async function removeFromLithoPass(sheets, passId, skidId, operator, opId) {
   const hist = skidHist(ix, o), coats = activeCoatings(hist);
   const targets = coats.filter((c) => String(c.jobId).trim() === passId);
   if (!targets.length) throw new Error('Ticket ' + ticket + ' is not in this pass (it may have been taken out already).');
+  const printed = targets.reduce((n, c) => Math.max(n, printCountOf(c.item)), 0);
+  if (printed && coats.some((c) => String(c.jobId).trim() !== passId && printCountOf(c.item) > printed))
+    throw new Error('Ticket ' + ticket + ' has more colors from a later print pass. Take it out of that pass first.');
   const resumed = stampedBy(o, opId);
   const st = String(o['Status'] || '').trim() || STATUS.CURRENT;
   if (!resumed && PASS_LIVE.indexOf(st) === -1) throw new Error('Ticket ' + ticket + ' is ' + st + ' now — change it in the Database.');
@@ -2660,6 +2736,8 @@ async function fixLithoPass(sheets, passId, fields, operator, opId) {
   const rates = (await readObjects(sheets, RATE)).rows;
   const newItem = fields.item != null ? String(fields.item || '').trim() : null;
   let newChem = pc.chemCode;
+  if (newItem !== null && newItem !== pc.item && (pc.item === PRINT_ITEM || newItem.toUpperCase().indexOf('LITHO PRINT') === 0))
+    throw new Error('A print pass can\'t be changed to another coating (or back). Remove its tickets and start a new pass.');
   if (newItem !== null) {
     if (!newItem) throw new Error('Pick the coating.');
     const rr = rates.filter((r) => String(r['Item'] || '').trim() === newItem && String(r['Group'] || '').trim())[0];
@@ -2681,7 +2759,8 @@ async function fixLithoPass(sheets, passId, fields, operator, opId) {
     });
   }
   if (newItem !== null) {
-    if (newItem !== pc.item || newChem !== pc.chemCode) Object.assign(pf, { 'Coatings': newItem + (newChem ? ' (' + newChem + ')' : ''), 'Coatings JSON': JSON.stringify([{ item: newItem, chemCode: newChem }]) });
+    const npc = Object.assign({}, pc, { item: newItem, chemCode: newChem });
+    if (newItem !== pc.item || newChem !== pc.chemCode) Object.assign(pf, { 'Coatings': passCoatingText(npc), 'Coatings JSON': JSON.stringify([npc]) });
     const plan = [];
     members.forEach((m) => {
       if (m.coat.item === newItem) return;   // already this coating (or changed by an earlier try)
@@ -2733,6 +2812,7 @@ async function fixLithoPassTicket(sheets, passId, skidId, fields, operator, opId
   if (fields.group != null) {
     const g = String(fields.group || '').trim(), s = String(fields.sub == null ? '' : fields.sub).trim();
     if (g !== m.coat.group || s !== String(m.coat.sub || '').trim()) {
+      if (printCountOf(m.coat.item)) throw new Error('A print is priced by its colors, not its size — nothing to change here.');
       const n = priceOnSize((await readObjects(sheets, RATE)).rows, g, s, m.coat.item);
       if (!n) throw new Error('No price for ' + m.coat.item + ' on ' + (g || '(no size)') + (s ? ' ' + s : '') + '.');
       n.chemCode = m.coat.chemCode || n.chemCode;

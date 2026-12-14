@@ -2039,6 +2039,13 @@ const RATE_P = [RATE_H,
   ['401 & 404 ENDS', '', '', 'OUTSIDE CLEAR END ENAMEL', '51S01AB', 0.5, 1, 1.5],
   ['211 Diameter', '28-OUT', '', 'OUTSIDE SIZE COAT', '51S28AA', 0.5, 0.75, 1.25],
   ['Specialty / Low Volume / Setup', '', '', 'WAX ONLY', '', 3, 4, 7],
+  ['Specialty / Low Volume / Setup', '', '', 'LITHO PRINT SINGLE COLOR - ONE', '', 4, 5, 9],
+  ['Specialty / Low Volume / Setup', '', '', 'LITHO PRINT TWO COLOR - ONE', '', 5, 7, 12],
+  ['Specialty / Low Volume / Setup', '', '', 'LITHO PRINT TWO COLOR - TWO', '', 8, 12.5, 20.5],
+  ['Specialty / Low Volume / Setup', '', '', 'LITHO PRINT TWO COLOR - THREE', '', 10, 20, 30],
+  ['Specialty / Low Volume / Setup', '', '', 'LITHO PRINT TWO COLOR - FOUR', '', 16, 30.32, 46.32],
+  ['Specialty / Low Volume / Setup', '', '', 'LITHO PRINT TWO COLOR - FIVE', '', 20, 30, 50],
+  ['Specialty / Low Volume / Setup', '', '', 'LITHO PRINT TWO COLOR - SIX', '', 20, 40, 60],
 ];
 function pskid(t, id, status, endUse, bw, extra) {
   const o = Object.assign({ 'Ticket': t, 'Skid ID': id, 'Status': status, 'QTY/LOAD': 500, 'Weight': 2500, 'Litho': '', 'End Use': endUse, 'BW': bw }, extra || {});
@@ -2315,6 +2322,74 @@ const tkOf = (r, id) => (r && r.result && r.result.pass ? r.result.pass.tickets.
   ok('card remove: the pass count follows', String(passRow(f, P2)['Ticket Count']) === '0', passRow(f, P2));
   const rv = await call('getLithoReview', []);
   ok('card: nothing left waiting in Foreman Review', rv.ok && rv.result.passes.length === 0, rv);
+}
+
+
+// P4. Size-first passes: priced on the pass's size / #OUT. Print passes: 1-2 colors a pass, the
+// ticket charged by its colors in all (TWO COLOR - N), each pass adding the difference.
+{ const f = freshPasses();
+  const SZ = '603X408,409,410,700,812';
+  const L3 = 'Litho Line 3', L1 = 'Litho Line 1';
+  const badSize = await call('createLithoPass', [L3, { group: 'NOPE', sub: '5-OUT', item: 'OUTSIDE SIZE COAT' }, 'Acme Foods', 'Ann', 'op-z0']);
+  ok('size pass: the size must be in the rate table', !badSize.ok && /no size NOPE/.test(badSize.error), badSize);
+  const badSub = await call('createLithoPass', [L3, { group: SZ, sub: '99-OUT', item: 'OUTSIDE SIZE COAT' }, 'Acme Foods', 'Ann', 'op-z0b']);
+  ok('size pass: the #OUT must be on that size', !badSub.ok && /no 99-OUT/.test(badSub.error), badSub);
+  const notOn = await call('createLithoPass', [L3, { group: '401 & 404 ENDS', sub: '', item: 'OUTSIDE SIZE COAT' }, 'Acme Foods', 'Ann', 'op-z0c']);
+  ok('size pass: the coating must have a price on that size', !notOn.ok && /no price on 401 & 404 ENDS/.test(notOn.error), notOn);
+  const c1 = await call('createLithoPass', [L3, { group: SZ, sub: '10-OUT', item: 'OUTSIDE SIZE COAT' }, 'Acme Foods', 'Ann', 'op-z1']);
+  const P1 = c1.ok && c1.result.pass.passId;
+  ok('size pass: started with its size and #OUT', c1.ok && c1.result.pass.group === SZ && c1.result.pass.sub === '10-OUT' && c1.result.pass.chemCode === '51S28AA'
+    && passRow(f, P1)['Coatings'] === 'OUTSIDE SIZE COAT (51S28AA) on ' + SZ + ' 10-OUT', [c1, passRow(f, P1)]);
+  const s1 = await call('lithoPassScan', [P1, 'SKD-000007', { testedBw: 90 }, 'Ann', 'op-z2']);
+  ok('size pass: priced on the pass size, not the End Use', s1.ok && Number(skidRow(f, 'SKD-000007')['Litho']) === 3, [s1, skidRow(f, 'SKD-000007')]);
+  const t1 = f.rows(SID, 'Transactions').filter((t) => t['Job ID'] === P1);
+  ok('size pass: the coating row has the pass size', t1.length === 1 && t1[0]['Group'] === SZ && t1[0]['Sub-Variant'] === '10-OUT' && Number(t1[0]['Pass Total Cost']) === 3, t1);
+  const wax = await call('createLithoPass', [L1, { group: SZ, sub: '10-OUT', item: 'WAX ONLY' }, 'Acme Foods', 'Ann', 'op-z3']);
+  ok('size pass: an add-on is fine on any size', wax.ok && wax.result.pass.item === 'WAX ONLY', wax);
+
+  const none = await call('createLithoPass', [L3, { group: SZ, sub: '10-OUT', item: 'LITHO PRINT TWO COLOR', colors: [] }, 'Acme Foods', 'Ann', 'op-z4']);
+  ok('print: needs a color', !none.ok && /Pick the color/.test(none.error), none);
+  const three = await call('createLithoPass', [L3, { group: SZ, sub: '10-OUT', item: 'LITHO PRINT TWO COLOR', colors: ['Red', 'Blue', 'Green'] }, 'Acme Foods', 'Ann', 'op-z5']);
+  ok('print: at most 2 colors a pass', !three.ok && /at most 2 colors/.test(three.error), three);
+  const pr1 = await call('createLithoPass', [L3, { group: SZ, sub: '10-OUT', item: 'LITHO PRINT TWO COLOR', colors: [' Red ', 'Blue', 'red'] }, 'Acme Foods', 'Ann', 'op-z6']);
+  const PR1 = pr1.ok && pr1.result.pass.passId;
+  ok('print: started with its colors (tidied, no repeats)', pr1.ok && pr1.result.pass.colors.join() === 'Red,Blue' && /— Red, Blue$/.test(passRow(f, PR1)['Coatings']), [pr1, passRow(f, PR1)]);
+  const a = await call('lithoPassScan', [PR1, 'SKD-000001', { testedBw: 75 }, 'Ann', 'op-z7']);
+  const ta = f.rows(SID, 'Transactions').filter((t) => t['Job ID'] === PR1);
+  ok('print: 2 colors = TWO COLOR - TWO at its full price', a.ok && Number(skidRow(f, 'SKD-000001')['Litho']) === 20.5 && ta.length === 1 && ta[0]['Item'] === 'LITHO PRINT TWO COLOR - TWO'
+    && Number(ta[0]['Pass Total Cost']) === 20.5 && /Colors: Red, Blue \(2 in all\)/.test(ta[0]['Notes']), [a, ta]);
+  const lineNow = await call('getLithoLine', [L3]);
+  ok('print: the line remembers the colors', lineNow.ok && lineNow.result.colors.join() === 'Red,Blue', lineNow.result && lineNow.result.colors);
+  const pr2 = await call('createLithoPass', [L3, { group: SZ, sub: '10-OUT', item: 'LITHO PRINT TWO COLOR', colors: ['Green'] }, 'Acme Foods', 'Ann', 'op-z8']);
+  const PR2 = pr2.ok && pr2.result.pass.passId;
+  const b = await call('lithoPassScan', [PR2, 'SKD-000001', {}, 'Ann', 'op-z9']);
+  const tb = f.rows(SID, 'Transactions').filter((t) => t['Job ID'] === PR2);
+  ok('print: a 3rd color makes it TWO COLOR - THREE, adding only the difference', b.ok && tb.length === 1 && tb[0]['Item'] === 'LITHO PRINT TWO COLOR - THREE'
+    && Number(tb[0]['Pass Total Cost']) === 9.5 && Number(tb[0]['Application Cost']) === 2 && Number(skidRow(f, 'SKD-000001')['Litho']) === 30 && /3 in all, was 2/.test(tb[0]['Notes']), [b, tb]);
+  const early = await call('removeFromLithoPass', [PR1, 'SKD-000001', 'Alex', 'op-z10']);
+  ok('print: the earlier print pass can\'t be taken out first', !early.ok && /later print pass/.test(early.error) && Number(skidRow(f, 'SKD-000001')['Litho']) === 30, early);
+  const pr3 = await call('createLithoPass', [L3, { group: SZ, sub: '10-OUT', item: 'LITHO PRINT TWO COLOR', colors: ['Gold', 'Black'] }, 'Acme Foods', 'Ann', 'op-z11']);
+  const PR3 = pr3.ok && pr3.result.pass.passId;
+  const c = await call('lithoPassScan', [PR3, 'SKD-000001', {}, 'Ann', 'op-z12']);
+  ok('print: 5 colors = FIVE in all', c.ok && Number(skidRow(f, 'SKD-000001')['Litho']) === 50, [c, skidRow(f, 'SKD-000001')]);
+  const pr4 = await call('createLithoPass', [L3, { group: SZ, sub: '10-OUT', item: 'LITHO PRINT TWO COLOR', colors: ['White', 'Pink'] }, 'Acme Foods', 'Ann', 'op-z13']);
+  const PR4 = pr4.ok && pr4.result.pass.passId;
+  const nTx = f.rows(SID, 'Transactions').length;
+  const d = await call('lithoPassScan', [PR4, 'SKD-000001', {}, 'Ann', 'op-z14']);
+  ok('print: past SIX colors refused, nothing saved', !d.ok && /already has 5 color/.test(d.error) && f.rows(SID, 'Transactions').length === nTx && Number(skidRow(f, 'SKD-000001')['Litho']) === 50, d);
+  const u = await call('removeFromLithoPass', [PR3, 'SKD-000001', 'Ann', 'op-z15']);
+  ok('print: undo drops it back to THREE', u.ok && Number(skidRow(f, 'SKD-000001')['Litho']) === 30, [u, skidRow(f, 'SKD-000001')]);
+  const e = await call('lithoPassScan', [PR4, 'SKD-000001', {}, 'Ann', 'op-z16']);
+  const te = f.rows(SID, 'Transactions').filter((t) => t['Job ID'] === PR4);
+  ok('print: then 2 more = FIVE again', e.ok && te[0]['Item'] === 'LITHO PRINT TWO COLOR - FIVE' && Number(skidRow(f, 'SKD-000001')['Litho']) === 50, te);
+  const recolor = await call('fixLithoPass', [PR4, { item: 'OUTSIDE SIZE COAT' }, 'Alex', 'op-z17']);
+  ok('print: the foreman can\'t turn a print pass into a coating', !recolor.ok && /print pass can't be changed/.test(recolor.error), recolor);
+  const toPrint = await call('fixLithoPass', [P1, { item: 'LITHO PRINT TWO COLOR - TWO' }, 'Alex', 'op-z18']);
+  ok('print: nor a coating pass into a print', !toPrint.ok && /print pass can't be changed/.test(toPrint.error), toPrint);
+  const resize = await call('fixLithoPassTicket', [PR4, 'SKD-000001', { group: SZ, sub: '5-OUT' }, 'Alex', 'op-z19']);
+  ok('print: no size change on a print', !resize.ok && /priced by its colors/.test(resize.error), resize);
+  const fixCust = await call('fixLithoPassTicket', [PR4, 'SKD-000001', { customer: 'Bolt Co' }, 'Alex', 'op-z20']);
+  ok('print: the ticket customer can still be fixed', fixCust.ok && skidRow(f, 'SKD-000001')['Customer'] === 'Bolt Co', fixCust);
 }
 
 console.log((fail ? '✗' : '✓') + ' worker_test: ' + pass + ' passed, ' + fail + ' failed');

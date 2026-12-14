@@ -2693,6 +2693,9 @@ const RATE_L = (() => {
     ['401 & 404 ENDS', '', 'OUTSIDE CLEAR END ENAMEL', '51S01AB', 1.5],
     ['Specialty / Low Volume / Setup', '', 'WAX ONLY', '', 7],
     ['Specialty / Low Volume / Setup', '', 'OLD GOLD DO NOT USE', '', 9],
+    ['Specialty / Low Volume / Setup', '', 'LITHO PRINT SINGLE COLOR - ONE', '', 9],
+    ['Specialty / Low Volume / Setup', '', 'LITHO PRINT TWO COLOR - ONE', '', 12],
+    ['Specialty / Low Volume / Setup', '', 'LITHO PRINT TWO COLOR - TWO', '', 20.5],
   ];
   const groups = [], tree = {};
   rows.forEach(([g, sub, item, chemCode, totalCost]) => {
@@ -2700,15 +2703,16 @@ const RATE_L = (() => {
     if (!tree[g].items[sub]) { tree[g].items[sub] = []; tree[g].subs.push(sub); }
     tree[g].items[sub].push({ item, chemCode, appCost: 0, lineCost: 0, totalCost });
   });
-  return { groups, tree, addonGroup: 'Specialty / Low Volume / Setup', addons: [] };
+  const addons = tree['Specialty / Low Volume / Setup'].items[''].filter((it) => !/DO NOT USE/.test(it.item));
+  return { groups, tree, addonGroup: 'Specialty / Low Volume / Setup', addons };
 })();
 const noErrors = (calls) => ok('no page errors', !calls.some((c) => c.fn === '__pageerror'), calls.filter((c) => c.fn === '__pageerror'));
 { let running = null;
-  const lineOut = (a) => ({ line: a, pass: running, customers: ['Cora Beverages', 'Dell Foods'] });
+  const lineOut = (a) => ({ line: a, pass: running, customers: ['Cora Beverages', 'Dell Foods'], colors: ['Red', 'PMS 286 Blue'] });
   const { page, calls } = await boot(Object.assign({}, base, {
     getRateTree: () => R(RATE_L),
     getLithoLine: (a) => R(lineOut(a[0])),
-    createLithoPass: (a) => { running = { passId: 'PASS-000003', line: a[0], item: a[1].item, chemCode: a[1].chemCode, customer: a[2], createdAt: '2026-12-14 07:05:00', createdBy: a[3], status: 'Running', tickets: [] };
+    createLithoPass: (a) => { running = { passId: 'PASS-000003', line: a[0], item: a[1].item, chemCode: a[1].chemCode, group: a[1].group, sub: a[1].sub, colors: a[1].colors || [], customer: a[2], createdAt: '2026-12-14 07:05:00', createdBy: a[3], status: 'Running', tickets: [] };
       return R(lineOut(a[0])); },
   }));
   await enterLitho(page, 'Worker');
@@ -2717,19 +2721,30 @@ const noErrors = (calls) => ok('no page errors', !calls.some((c) => c.fn === '__
   const gl = calls.filter((c) => c.fn === 'getLithoLine');
   ok('the line is loaded and remembered', gl.length === 1 && gl[0].args[0] === 'Litho Line 1' && (await page.evaluate(() => localStorage.getItem('cscLithoLine'))) === 'Litho Line 1');
   ok('no pass running: says so, with a big New pass button', (await page.textContent('#view')).includes('No pass is running') && !!(await page.$('#llNewBtn')));
-  await page.click('#llNewBtn'); await page.waitForSelector('#llNewCode');
-  ok('before a code is typed only the no-code coatings show', !(await page.$('[data-coatpick="OUTSIDE SIZE COAT"]')) && !!(await page.$('[data-coatpick="WAX ONLY"]')));
-  ok('DO NOT USE coatings are never offered', !(await page.$('[data-coatpick="OLD GOLD DO NOT USE"]')));
-  await page.fill('#llNewCode', '51s01'); await page.waitForTimeout(100);
-  let picks = await page.$$eval('[data-coatpick]', (bs) => bs.map((b) => b.getAttribute('data-coatpick')));
-  ok('a code shared by two coatings shows both', picks.length === 2 && picks.includes('OUTSIDE CLEAR BODY VARNISH') && picks.includes('OUTSIDE CLEAR END ENAMEL'), picks);
-  await page.fill('#llNewCode', '99999'); await page.waitForTimeout(100);
-  ok('an unknown code says so and offers the no-code list', /No coating has the code "99999"/.test(await page.textContent('#llNewHits')) && !!(await page.$('[data-coatpick="WAX ONLY"]')));
-  await page.fill('#llNewCode', '51S28AA'); await page.waitForTimeout(100);
-  picks = await page.$$eval('[data-coatpick]', (bs) => bs.map((b) => b.getAttribute('data-coatpick')));
-  ok('one coating for the code, listed once (it has two sizes)', picks.length === 1 && picks[0] === 'OUTSIDE SIZE COAT', picks);
-  await page.click('[data-coatpick="OUTSIDE SIZE COAT"]'); await page.waitForTimeout(100);
-  ok('the picked coating shows with its chem code', (await page.textContent('#view')).includes('✓ OUTSIDE SIZE COAT') && (await page.textContent('#view')).includes('51S28AA'));
+  await page.click('#llNewBtn'); await page.waitForSelector('#llSize');
+  const SZ = '603X408,409,410,700,812';
+  const opts = (sel) => page.$$eval(sel + ' option', (os) => os.filter((o) => o.value !== '').map((o) => o.textContent));
+  ok('size comes first: the sizes, not the add-on group', JSON.stringify(await opts('#llSize')) === JSON.stringify([SZ, '401 & 404 ENDS']) && !(await page.$('#llItem')), await opts('#llSize'));
+  await page.selectOption('#llSize', SZ); await page.waitForTimeout(80);
+  ok('#OUT defaults to the most', (await page.$eval('#llSub', (el) => el.value)) === '10-OUT');
+  let items = await opts('#llItem');
+  ok('the coatings for that size, the add-ons, and one LITHO PRINT choice', items.join('|') === 'OUTSIDE SIZE COAT|OUTSIDE CLEAR BODY VARNISH|OUTSIDE CLEAR END ENAMEL|WAX ONLY (add-on)|LITHO PRINT (1 or 2 colors)', items);
+  ok('no single-color print and no DO NOT USE', !items.some((t) => /SINGLE|DO NOT USE/.test(t)));
+  await page.selectOption('#llChem', '51S01AB'); await page.waitForTimeout(80);
+  items = await opts('#llItem');
+  ok('a chem code with two coatings narrows the list to them', items.join('|') === 'OUTSIDE CLEAR BODY VARNISH|OUTSIDE CLEAR END ENAMEL' && (await page.$eval('#llItem', (el) => el.value)) === '', items);
+  await page.selectOption('#llItem', { label: 'OUTSIDE CLEAR BODY VARNISH' }); await page.waitForTimeout(80);
+  ok('then picking the coating keeps the code', (await page.$eval('#llChem', (el) => el.value)) === '51S01AB' && (await page.$eval('#llItem', (el) => el.selectedOptions[0].textContent)) === 'OUTSIDE CLEAR BODY VARNISH');
+  await page.selectOption('#llChem', '51S28AA'); await page.waitForTimeout(80);
+  ok('a chem code with one coating picks it', (await page.$eval('#llItem', (el) => el.selectedOptions[0].textContent)) === 'OUTSIDE SIZE COAT');
+  await page.selectOption('#llChem', ''); await page.waitForTimeout(80);
+  await page.selectOption('#llItem', { label: 'OUTSIDE CLEAR END ENAMEL' }); await page.waitForTimeout(80);
+  ok('picking the coating fills its chem code', (await page.$eval('#llChem', (el) => el.value)) === '51S01AB');
+  await page.selectOption('#llSub', '5-OUT'); await page.waitForTimeout(80);
+  ok('a coating not on the new #OUT is cleared', (await page.$eval('#llItem', (el) => el.value)) === '' && (await opts('#llItem'))[0] === 'OUTSIDE SIZE COAT');
+  await page.selectOption('#llSub', '10-OUT'); await page.waitForTimeout(80);
+  await page.selectOption('#llItem', { label: 'OUTSIDE SIZE COAT' }); await page.waitForTimeout(80);
+  ok('no colors asked for a coating', !(await page.$('#llColor')) && !(await page.$('[data-llcolor]')));
   await page.click('#llNewStart'); await page.waitForTimeout(100);
   ok('no customer: not started', calls.filter((c) => c.fn === 'createLithoPass').length === 0 && /Enter the customer/.test(await page.textContent('#toast')));
   await page.fill('#llCust', 'G/P'); await page.click('#llNewStart'); await page.waitForTimeout(100);
@@ -2738,12 +2753,31 @@ const noErrors = (calls) => ok('no page errors', !calls.some((c) => c.fn === '__
   ok('a recent customer is one tap', (await page.$eval('#llCust', (el) => el.value)) === 'Cora Beverages');
   await page.click('#llNewStart'); await page.waitForTimeout(250);
   const cp = calls.filter((c) => c.fn === 'createLithoPass');
-  ok('Start pass sends the line, coating, customer and name', cp.length === 1 && cp[0].args[0] === 'Litho Line 1' && cp[0].args[1].item === 'OUTSIDE SIZE COAT' && cp[0].args[1].chemCode === '51S28AA' &&
+  ok('Start pass sends the line, size, #OUT, coating, customer and name', cp.length === 1 && cp[0].args[0] === 'Litho Line 1' && JSON.stringify(cp[0].args[1]) === JSON.stringify({ group: SZ, sub: '10-OUT', item: 'OUTSIDE SIZE COAT', chemCode: '51S28AA' }) &&
     cp[0].args[2] === 'Cora Beverages' && cp[0].args[3] === 'Worker', cp.map((c) => c.args));
-  const v = await page.textContent('#view');
-  ok('the running pass shows, and the scan box is ready', v.includes('Running now') && v.includes('Cora Beverages') && v.includes('Started 2026-12-14 07:05') && (await page.evaluate(() => document.activeElement && document.activeElement.id === 'llScan')));
-  await page.click('#llNewBtn'); await page.waitForSelector('#llNewCode');
+  let v = await page.textContent('#view');
+  ok('the running pass shows with its size, and the scan box is ready', v.includes('Running now') && v.includes('Cora Beverages') && v.includes('Size: ' + SZ + ' · 10-OUT') && v.includes('Started 2026-12-14 07:05') && (await page.evaluate(() => document.activeElement && document.activeElement.id === 'llScan')));
+  await page.click('#llNewBtn'); await page.waitForSelector('#llSize');
   ok('a new pass says it ends the running one', /ends the pass running now \(OUTSIDE SIZE COAT for Cora Beverages\)/.test(await page.textContent('#view')));
+  // A print pass: pick 1 or 2 colors (recent ones are a tap, a new one is typed)
+  await page.selectOption('#llSize', SZ); await page.waitForTimeout(80);
+  await page.selectOption('#llItem', { label: 'LITHO PRINT (1 or 2 colors)' }); await page.waitForTimeout(80);
+  ok('LITHO PRINT asks for the colors, recent ones first', /Colors in this pass \(1 or 2\)/.test(await page.textContent('#view')) && !!(await page.$('[data-llcolor="Red"]')) && !!(await page.$('[data-llcolor="PMS 286 Blue"]')) && !!(await page.$('#llColor')));
+  await page.click('[data-llcust="Dell Foods"]'); await page.waitForTimeout(50);
+  await page.click('#llNewStart'); await page.waitForTimeout(100);
+  ok('no color: not started', calls.filter((c) => c.fn === 'createLithoPass').length === 1 && /Pick the color/.test(await page.textContent('#toast')));
+  await page.click('[data-llcolor="Red"]'); await page.waitForTimeout(50);
+  await page.fill('#llColor', '  Green '); await page.press('#llColor', 'Enter'); await page.waitForTimeout(50);
+  ok('2 colors is the most: no more to add', !(await page.$('#llColor')) && !(await page.$('[data-llcolor]')) && /2 colors is the most/.test(await page.textContent('#view')));
+  await page.click('[data-llcolorx="0"]'); await page.waitForTimeout(50);
+  ok('tapping a picked color takes it off', !!(await page.$('#llColor')) && !!(await page.$('[data-llcolor="Red"]')));
+  await page.click('[data-llcolor="PMS 286 Blue"]'); await page.waitForTimeout(50);
+  await page.click('#llNewStart'); await page.waitForTimeout(250);
+  const cp2 = calls.filter((c) => c.fn === 'createLithoPass');
+  ok('the print pass sends its colors', cp2.length === 2 && JSON.stringify(cp2[1].args[1]) === JSON.stringify({ group: SZ, sub: '10-OUT', item: 'LITHO PRINT TWO COLOR', chemCode: '', colors: ['Green', 'PMS 286 Blue'] }) && cp2[1].args[2] === 'Dell Foods', cp2.map((c) => c.args));
+  v = await page.textContent('#view');
+  ok('the running print pass shows its colors', v.includes('LITHO PRINT — Green, PMS 286 Blue') && v.includes('Dell Foods'), v.slice(0, 400));
+  await page.click('#llNewBtn'); await page.waitForSelector('#llSize');
   await page.click('#llNewCancel'); await page.waitForTimeout(50);
   ok('Cancel goes back to the running pass', !!(await page.$('#llScan')));
   await page.click('#backBtn'); await page.waitForTimeout(100);

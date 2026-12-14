@@ -238,7 +238,7 @@
     <div class="dept" id="deptLabel"></div>
     <div class="header-right">
       <button id="backBtn" style="display:none">&larr; Back</button>
-      <span class="version" id="appVersion">v1.119.0</span>
+      <span class="version" id="appVersion">v1.120.0</span>
     </div>
   </header>
   <div class="tabbar" id="tabbar">
@@ -9388,7 +9388,7 @@
   var LITHO_LINES = ['Litho Line 3', 'Litho Line 1'];
   var llData = null;      // getLithoLine(): { line, pass: {passId, item, chemCode, customer, tickets[]} | null, customers }
   var llMode = '';        // '' | 'new' (the New pass form is open)
-  var llNew = null;       // the New pass form: { code, coat: {item, chemCode} | null, customer }
+  var llNew = null;       // the New pass form: { group, sub, item, chemCode, chemOnly, colors[], customer }
   var llBusy = false;     // a scan is being saved
   var llPending = null;   // a ticket just added on the spot: scanned in once the line is back
   var llLineMem = '';     // the line, if this browser can't store it
@@ -9432,7 +9432,7 @@
       Object.keys(node.items || {}).forEach(function (sub) {
         (node.items[sub] || []).forEach(function (it) {
           var name = String(it.item || '').trim();
-          if (!name || /DO NOT USE/i.test(name)) return;
+          if (!name || /DO NOT USE/i.test(name) || /^LITHO PRINT /i.test(name)) return;
           var c = by[name];
           if (!c) { c = by[name] = { item: name, codes: [] }; out.push(c); }
           var code = String(it.chemCode || '').trim();
@@ -9561,7 +9561,8 @@
     } else {
       html += '<div class="card" style="border-left:5px solid var(--accent)">' +
           '<div class="sub">' + esc(L('Running now', 'Corriendo ahora')) + ' · ' + esc(p.passId) + '</div>' +
-          '<div class="ticket-id" style="font-size:21px">' + esc(p.item) + (p.chemCode ? ' <span class="sub" style="font-weight:400">· ' + esc(p.chemCode) + '</span>' : '') + '</div>' +
+          '<div class="ticket-id" style="font-size:21px">' + passTitleHtml(p) + '</div>' +
+          (p.group ? '<div class="sub">' + esc(L('Size', 'Tamaño')) + ': ' + esc(passSizeText(p)) + '</div>' : '') +
           '<div style="font-size:17px;margin-top:4px">' + esc(L('Customer', 'Cliente')) + ': <strong>' + esc(p.customer) + '</strong></div>' +
           '<div class="sub" style="margin-top:4px">' + esc(L('Started', 'Empezó')) + ' ' + esc(String(p.createdAt).slice(0, 16)) + (p.createdBy ? ' · ' + esc(p.createdBy) : '') + '</div>' +
           '<button class="btn secondary" id="llNewBtn" style="width:100%;margin-top:12px">+ ' + esc(L('New pass (a different coating or customer)', 'Nuevo pase (otro recubrimiento o cliente)')) + '</button>' +
@@ -9579,7 +9580,13 @@
     wireLithoGreeting();
     document.getElementById('llLineChange').onclick = renderLinePick;
     var nb = document.getElementById('llNewBtn');
-    if (nb) nb.onclick = function () { llMode = 'new'; llNew = { code: '', coat: null, customer: '' }; renderLithoLine(); var c = document.getElementById('llNewCode'); if (c) c.focus(); };
+    if (nb) nb.onclick = function () {
+      ensureRateData(function () {
+        if (state.view !== 'lithoLine') return;
+        llMode = 'new'; llNew = { group: '', sub: '', item: '', chemCode: '', chemOnly: false, colors: [], customer: '' };
+        renderLithoLine();
+      });
+    };
     if (llMode === 'new') wireLlNew();
     else if (p) { wireLlTickets(); wireLlScan(); }
   }
@@ -9614,19 +9621,75 @@
   }
 
   // ---- New pass ----
+  // ---- New pass: size, #OUT, coating (chem code or name), colors for a print, customer ----
+  var PRINT_ITEM = 'LITHO PRINT TWO COLOR';
+  function isPrintItem(item) { return String(item || '').toUpperCase() === PRINT_ITEM; }
+  // The pass's name as the line and the foreman read it: a print shows its colors.
+  function passTitleHtml(p, big) {
+    var name = isPrintItem(p.item) ? L('LITHO PRINT', 'IMPRESIÓN LITHO') + (p.colors && p.colors.length ? ' — ' + p.colors.join(', ') : '') : p.item;
+    return esc(name) + (p.chemCode ? ' <span class="sub" style="font-weight:400">· ' + esc(p.chemCode) + '</span>' : '');
+  }
+  function passSizeText(p) { return p.group ? p.group + (p.sub ? ' · ' + p.sub : '') : ''; }
+  function passShortName(p) { return isPrintItem(p.item) ? 'LITHO PRINT' + (p.colors && p.colors.length ? ' (' + p.colors.join(', ') + ')' : '') : p.item; }
+  function llSizes() {
+    return rateGroups().filter(function (g) {
+      if (g === rateData.addonGroup) return false;
+      return rateSubs(g).some(function (sub) { return rateItems(g, sub).some(function (it) { return !/DO NOT USE/i.test(it.item || ''); }); });
+    });
+  }
+  // The coatings for a size / #OUT: its own, then the add-ons, then one print choice (the press
+  // prints up to 2 colors a pass; the price follows the colors on the ticket).
+  function llCoatList(group, sub) {
+    var out = [], seen = {};
+    function add(it, addon) {
+      var item = String(it.item || '').trim(), code = String(it.chemCode || '').trim();
+      if (!item || /DO NOT USE/i.test(item) || /^LITHO PRINT /i.test(item)) return;
+      var k = item + '\u0001' + code;
+      if (seen[k]) return;
+      seen[k] = 1; out.push({ item: item, chemCode: code, addon: addon });
+    }
+    rateItems(group, sub).forEach(function (it) { add(it, false); });
+    (rateData.addons || []).forEach(function (it) { add(it, true); });
+    if ((rateData.addons || []).some(function (it) { return /^LITHO PRINT TWO COLOR - /i.test(it.item || ''); })) out.push({ item: PRINT_ITEM, chemCode: '', addon: true, print: true });
+    return out;
+  }
+  function llNewSetSize(n, group) {
+    var subs = rateSubs(group).filter(function (x) { return x !== ''; });
+    n.group = group; n.sub = group ? (highestOutSub(subs) || subs[0] || '') : '';
+    llNewKeepCoat(n);
+  }
+  function llNewKeepCoat(n) {   // a coating not on the new size / #OUT is cleared
+    var list = n.group ? llCoatList(n.group, n.sub) : [];
+    if (!list.some(function (c) { return c.item === n.item && c.chemCode === n.chemCode; })) { n.item = ''; if (!n.chemOnly) n.chemCode = ''; }
+    if (n.chemOnly && !list.some(function (c) { return c.chemCode === n.chemCode; })) { n.chemCode = ''; n.chemOnly = false; }
+  }
   function llNewFormHtml() {
     var n = llNew, d = llData || {};
     var custs = (d.customers || []).slice(0, 8);
-    return '<div class="card"><h3 style="margin-top:0">' + esc(L('New pass on ' + d.line, 'Nuevo pase en ' + d.line)) + '</h3>' +
-      (d.pass ? '<div class="sub" style="margin-bottom:10px">' + esc(L('Starting it ends the pass running now (' + d.pass.item + ' for ' + d.pass.customer + ').',
-        'Al empezarlo se termina el pase que corre ahora (' + d.pass.item + ' para ' + d.pass.customer + ').')) + '</div>' : '') +
-      '<h3 style="font-size:16px;margin:8px 0 6px">1. ' + esc(L('Coating', 'Recubrimiento')) + '</h3>' +
-      (n.coat
-        ? '<div class="queue-item"><div style="min-width:0"><div class="ticket-id">✓ ' + esc(n.coat.item) + '</div>' +
-            (n.coat.chemCode ? '<div class="sub">' + esc(n.coat.chemCode) + '</div>' : '') + '</div>' +
-            '<button class="btn secondary" id="llCoatChange" style="padding:8px 14px;font-size:14px">' + esc(L('Change', 'Cambiar')) + '</button></div>'
-        : coatPickHtml('llNew', n.code)) +
-      '<h3 style="font-size:16px;margin:16px 0 6px">2. ' + esc(L('Customer', 'Cliente')) + '</h3>' +
+    var step = function (num, en, es, top) { return '<h3 style="font-size:16px;margin:' + (top || 16) + 'px 0 6px">' + num + '. ' + esc(L(en, es)) + '</h3>'; };
+    var html = '<div class="card"><h3 style="margin-top:0">' + esc(L('New pass on ' + d.line, 'Nuevo pase en ' + d.line)) + '</h3>' +
+      (d.pass ? '<div class="sub" style="margin-bottom:10px">' + esc(L('Starting it ends the pass running now (' + passShortName(d.pass) + ' for ' + d.pass.customer + ').',
+        'Al empezarlo se termina el pase que corre ahora (' + passShortName(d.pass) + ' para ' + d.pass.customer + ').')) + '</div>' : '');
+    var sizes = llSizes();
+    html += step(1, 'Size', 'Tamaño', 8) + selectField('llSize', L('Size', 'Tamaño'), sizes, n.group);
+    var subs = n.group ? rateSubs(n.group).filter(function (x) { return x !== ''; }) : [];
+    if (subs.length) html += selectField('llSub', '#OUT', subs, n.sub);
+    if (n.group) {
+      var list = llCoatList(n.group, n.sub), codes = [];
+      list.forEach(function (c) { if (c.chemCode && codes.indexOf(c.chemCode) === -1) codes.push(c.chemCode); });
+      var shown = n.chemOnly ? list.filter(function (c) { return c.chemCode === n.chemCode; }) : list;
+      var opts = shown.map(function (c) {
+        return { value: list.indexOf(c), text: c.print ? L('LITHO PRINT (1 or 2 colors)', 'IMPRESIÓN LITHO (1 o 2 colores)') : c.item + (c.addon ? ' (' + L('add-on', 'extra') + ')' : '') };
+      });
+      var selIx = -1;
+      list.forEach(function (c, i) { if (c.item === n.item && c.chemCode === n.chemCode) selIx = i; });
+      html += step(2, 'Coating', 'Recubrimiento') +
+        '<div class="sub" style="margin-bottom:6px">' + esc(L('Pick the chem code or the coating — the other fills in.', 'Escoja el código químico o el recubrimiento — el otro se llena solo.')) + '</div>' +
+        selectField('llChem', L('Chem code', 'Código químico'), codes, n.chemCode) +
+        selectField('llItem', L('Coating', 'Recubrimiento'), opts, selIx === -1 ? '' : selIx);
+      if (isPrintItem(n.item)) html += llColorsHtml(n, d);
+    }
+    html += step(isPrintItem(n.item) ? 4 : 3, 'Customer', 'Cliente') +
       (custs.length ? '<div class="sub" style="margin-bottom:6px">' + esc(L('Tap a recent one, or type a new one.', 'Toque uno reciente, o escriba uno nuevo.')) + '</div>' +
         '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px">' + custs.map(function (c) {
           return '<button class="btn' + (cleanCustomer(n.customer).toLowerCase() === c.toLowerCase() ? '' : ' secondary') + '" data-llcust="' + esc(c) + '">' + esc(c) + '</button>';
@@ -9638,6 +9701,32 @@
         '<button class="btn secondary" id="llNewCancel" style="flex:1">' + esc(L('Cancel', 'Cancelar')) + '</button>' +
         '<button class="btn success" id="llNewStart" style="flex:2">' + esc(L('Start pass', 'Empezar pase')) + '</button>' +
       '</div></div>';
+    return html;
+  }
+  // Colors for a print pass: 1 or 2. Recent ones are one tap; a new one is typed.
+  function llColorsHtml(n, d) {
+    var picked = n.colors || [], full = picked.length >= 2;
+    var has = function (c) { return picked.some(function (x) { return x.toLowerCase() === c.toLowerCase(); }); };
+    var recent = (d.colors || []).filter(function (c) { return !has(c); }).slice(0, 12);
+    var html = '<h3 style="font-size:16px;margin:16px 0 6px">3. ' + esc(L('Colors in this pass (1 or 2)', 'Colores en este pase (1 o 2)')) + '</h3>';
+    html += '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px">' + (picked.length ? picked.map(function (c, i) {
+      return '<button class="btn" data-llcolorx="' + i + '">✓ ' + esc(c) + ' ✕</button>';
+    }).join('') : '<div class="sub">' + esc(L('No color picked yet.', 'Ningún color todavía.')) + '</div>') + '</div>';
+    if (full) return html + '<div class="sub">' + esc(L('2 colors is the most for one pass. Tap a color to take it off.', '2 colores es lo máximo por pase. Toque un color para quitarlo.')) + '</div>';
+    if (recent.length) html += '<div class="sub" style="margin-bottom:6px">' + esc(L('Tap a color, or type a new one.', 'Toque un color, o escriba uno nuevo.')) + '</div>' +
+      '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px">' + recent.map(function (c) {
+        return '<button class="btn secondary" data-llcolor="' + esc(c) + '">' + esc(c) + '</button>';
+      }).join('') + '</div>';
+    return html + '<div class="field" style="display:flex;gap:8px;align-items:center"><input id="llColor" autocomplete="off" placeholder="' + esc(L('New color, e.g. PMS 286 Blue', 'Color nuevo, p. ej. PMS 286 Azul')) + '" style="flex:1;min-width:0">' +
+      '<button class="btn secondary" id="llColorAdd" style="flex:none">' + esc(L('Add', 'Agregar')) + '</button></div>';
+  }
+  function llAddColor(c) {
+    var n = llNew; c = String(c || '').replace(/\s+/g, ' ').trim();
+    if (!c) return;
+    n.colors = n.colors || [];
+    if (n.colors.length >= 2) { toast(L('2 colors is the most for one pass', '2 colores es lo máximo por pase')); return; }
+    if (!n.colors.some(function (x) { return x.toLowerCase() === c.toLowerCase(); })) n.colors.push(c);
+    renderLithoLine();
   }
   function wireLlNew() {
     var n = llNew;
@@ -9646,25 +9735,51 @@
     Array.prototype.forEach.call(document.querySelectorAll('[data-llcust]'), function (b) {
       b.onclick = function () { n.customer = b.getAttribute('data-llcust'); renderLithoLine(); };
     });
-    var ch = document.getElementById('llCoatChange');
-    if (ch) ch.onclick = function () { n.coat = null; renderLithoLine(); var i = document.getElementById('llNewCode'); if (i) i.focus(); };
-    var code = document.getElementById('llNewCode');
-    if (code) code.addEventListener('input', function () { n.code = code.value; });
-    wireCoatPick('llNew', function (c, typed) {
-      if (!c) return;
-      n.coat = { item: c.item, chemCode: c.chemCode }; n.code = typed;
+    var size = document.getElementById('llSize');
+    if (size) size.onchange = function () { llNewSetSize(n, size.value); renderLithoLine(); };
+    var sub = document.getElementById('llSub');
+    if (sub) sub.onchange = function () { n.sub = sub.value; llNewKeepCoat(n); renderLithoLine(); };
+    var chem = document.getElementById('llChem');
+    if (chem) chem.onchange = function () {
+      n.chemCode = chem.value; n.chemOnly = !!chem.value;
+      var hits = n.chemCode ? llCoatList(n.group, n.sub).filter(function (c) { return c.chemCode === n.chemCode; }) : [];
+      if (hits.length === 1) n.item = hits[0].item;
+      else if (!hits.some(function (c) { return c.item === n.item; })) n.item = '';
       renderLithoLine();
+    };
+    var item = document.getElementById('llItem');
+    if (item) item.onchange = function () {
+      var c = item.value === '' ? null : llCoatList(n.group, n.sub)[Number(item.value)];
+      n.item = c ? c.item : ''; n.chemCode = c ? c.chemCode : (n.chemOnly ? n.chemCode : '');
+      if (c && !c.chemCode) n.chemOnly = false;
+      renderLithoLine();
+      if (c && c.print && !(n.colors || []).length) { var ci = document.getElementById('llColor'); if (ci && !(llData.colors || []).length) ci.focus(); }
+    };
+    Array.prototype.forEach.call(document.querySelectorAll('[data-llcolor]'), function (b) {
+      b.onclick = function () { llAddColor(b.getAttribute('data-llcolor')); };
     });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-llcolorx]'), function (b) {
+      b.onclick = function () { n.colors.splice(Number(b.getAttribute('data-llcolorx')), 1); renderLithoLine(); };
+    });
+    var ci = document.getElementById('llColor'), ca = document.getElementById('llColorAdd');
+    if (ca) ca.onclick = function () { llAddColor(ci.value); };
+    if (ci) ci.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); llAddColor(ci.value); } });
     document.getElementById('llNewCancel').onclick = function () { llMode = ''; llNew = null; renderLithoLine(); };
     document.getElementById('llNewStart').onclick = function () { llStartPass(this); };
   }
   function llStartPass(btn) {
     var n = llNew;
-    if (!n.coat) { toast(L('Pick the coating first', 'Escoja el recubrimiento primero')); return; }
+    if (!n.group) { toast(L('Pick the size first', 'Escoja el tamaño primero')); return; }
+    if (!n.item) { toast(L('Pick the coating', 'Escoja el recubrimiento')); return; }
+    var print = isPrintItem(n.item), ci = document.getElementById('llColor');
+    if (print && ci && ci.value.trim() && (n.colors || []).length < 2) { llAddColor(ci.value); }
+    if (print && !(n.colors || []).length) { toast(L('Pick the color(s) for this print', 'Escoja el/los color(es) de esta impresión')); return; }
     var c = cleanCustomer(n.customer), bad = customerProblem(c);
     if (bad) { toast(bad); var i = document.getElementById('llCust'); if (i) i.focus(); return; }
     btn.disabled = true; btn.textContent = L('Starting…', 'Empezando…');
-    runMutation('createLithoPass', [llData.line, { item: n.coat.item, chemCode: n.coat.chemCode }, c, lithoName(), newOpId()],
+    var coat = { group: n.group, sub: n.sub || '', item: n.item, chemCode: n.chemCode || '' };
+    if (print) coat.colors = n.colors.slice();
+    runMutation('createLithoPass', [llData.line, coat, c, lithoName(), newOpId()],
       function (res) {
         if (state.view !== 'lithoLine') return;
         llMode = ''; llNew = null;
@@ -9876,8 +9991,9 @@
         html += '<div class="sub" style="margin:8px 0 4px;font-weight:700">' + esc(lrDayLabel(k)) + '</div><div class="card" style="padding:4px 12px">';
         byDay[k].forEach(function (p) {
           html += '<div class="queue-item" data-lrpass="' + esc(p.passId) + '" style="cursor:pointer">' +
-            '<div style="min-width:0"><div class="ticket-id">' + esc(p.item) + (p.chemCode ? ' <span class="sub" style="font-weight:400">· ' + esc(p.chemCode) + '</span>' : '') + '</div>' +
+            '<div style="min-width:0"><div class="ticket-id">' + passTitleHtml(p) + '</div>' +
               '<div style="font-size:15px">' + esc(p.customer) + '</div>' +
+              (p.group ? '<div class="sub">' + esc(passSizeText(p)) + '</div>' : '') +
               '<div class="sub">' + esc(p.passId) + ' · ' + esc(L(p.count + ' ticket(s)', p.count + ' ticket(s)')) +
                 (p.waiting !== p.count ? ' · ' + esc(L(p.waiting + ' waiting', p.waiting + ' esperando')) : '') + ' · ' + money(p.cost) +
                 (p.status === 'Running' ? ' · ' + esc(L('running now', 'corriendo ahora')) : '') + '</div>' +
@@ -9949,9 +10065,10 @@
     var waiting = tks.filter(function (t) { return !t.approved; }).length;
     var total = tks.reduce(function (s, t) { return s + (Number(t.cost) || 0); }, 0);
     var html = '<div class="card">' +
-      '<div class="ticket-id" style="font-size:19px">' + esc(p.item) + (p.chemCode ? ' <span class="sub" style="font-weight:400">· ' + esc(p.chemCode) + '</span>' : '') +
+      '<div class="ticket-id" style="font-size:19px">' + passTitleHtml(p) +
         ' <span class="badge ' + (p.status === 'Running' ? 'inprogress' : 'notstarted') + '">' + esc(p.status === 'Running' ? L('Running', 'Corriendo') : L('Ended', 'Terminado')) + '</span></div>' +
       '<div style="font-size:16px;margin-top:4px">' + esc(L('Customer', 'Cliente')) + ': <strong>' + esc(p.customer) + '</strong></div>' +
+      (p.group ? '<div class="sub" style="margin-top:4px">' + esc(L('Size', 'Tamaño')) + ': ' + esc(passSizeText(p)) + '</div>' : '') +
       '<div class="sub" style="margin-top:4px">' + esc(p.line) + ' · ' + esc(p.passId) + ' · ' + esc(L('started', 'empezó')) + ' ' + esc(String(p.createdAt).slice(0, 16)) + (p.createdBy ? ' · ' + esc(p.createdBy) : '') + '</div>' +
       '<div class="row" style="margin-top:10px">' +
         '<div class="stat"><div class="num">' + tks.length + '</div><div class="label">' + esc(L('Tickets', 'Tickets')) + '</div></div>' +
@@ -9959,7 +10076,7 @@
         '<div class="stat"><div class="num">' + money(total) + '</div><div class="label">' + esc(L('Litho cost', 'Costo de litho')) + '</div></div>' +
       '</div>' +
       '<div class="row" style="margin-top:10px">' +
-        '<button class="btn secondary" id="lpCoatBtn" style="flex:1">' + esc(L('Change coating', 'Cambiar recubrimiento')) + '</button>' +
+        (isPrintItem(p.item) ? '' : '<button class="btn secondary" id="lpCoatBtn" style="flex:1">' + esc(L('Change coating', 'Cambiar recubrimiento')) + '</button>') +
         '<button class="btn secondary" id="lpCustBtn" style="flex:1">' + esc(L('Change customer', 'Cambiar cliente')) + '</button>' +
       '</div>';
     if (lpPanel === 'coat') {
@@ -10042,7 +10159,7 @@
   }
   function wireLithoPass() {
     var p = lpData.pass;
-    document.getElementById('lpCoatBtn').onclick = function () { lpPanel = lpPanel === 'coat' ? '' : 'coat'; renderLithoPass(); var i = document.getElementById('lpCoatCode'); if (i) i.focus(); };
+    if (document.getElementById('lpCoatBtn')) document.getElementById('lpCoatBtn').onclick = function () { lpPanel = lpPanel === 'coat' ? '' : 'coat'; renderLithoPass(); var i = document.getElementById('lpCoatCode'); if (i) i.focus(); };
     document.getElementById('lpCustBtn').onclick = function () { lpPanel = lpPanel === 'cust' ? '' : 'cust'; renderLithoPass(); };
     if (lpPanel === 'coat') wireCoatPick('lpCoat', function (c) {
       if (!c) return;
@@ -10138,7 +10255,7 @@
       return;
     }
     showConfirm(L('Approve this pass?', '¿Aprobar este pase?'),
-      L('Approve ' + waiting.length + ' ticket(s) in ' + p.passId + ' (' + p.item + ' for ' + p.customer + ')?', '¿Aprobar ' + waiting.length + ' ticket(s) de ' + p.passId + ' (' + p.item + ' para ' + p.customer + ')?'),
+      L('Approve ' + waiting.length + ' ticket(s) in ' + p.passId + ' (' + passShortName(p) + ' for ' + p.customer + ')?', '¿Aprobar ' + waiting.length + ' ticket(s) de ' + p.passId + ' (' + passShortName(p) + ' para ' + p.customer + ')?'),
       go, L('Approve', 'Aprobar'));
   }
 
