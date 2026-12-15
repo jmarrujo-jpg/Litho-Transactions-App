@@ -2452,5 +2452,28 @@ const tkOf = (r, id) => (r && r.result && r.result.pass ? r.result.pass.tickets.
   ok('size table: refused when there is no set-up charge to work from', !noSetup.ok && /SET UP CHARGE FOR COATING/.test(noSetup.error), noSetup);
 }
 
+// S2. The specialty / low volume hourly rate: added once as a specialty price, raised with the
+// other specialty prices, never offered as a coating on the floor.
+{ const f = makeFake({ [SID]: {
+    'Litho Rate Table': [RATE_H,
+      ['603X408', '10-OUT', 131.184, 'FULL ENAMEL BPANI', '31S46AM', 11.8, 6.44, 18.24],
+      ['Specialty / Low Volume / Setup', '', '', 'WAX ONLY', '', 0, 0, 7.68]],
+  } });
+  globalThis.fetch = f.fetchImpl;
+  const a = await call('addRate', [{ group: 'Specialty / Low Volume / Setup', sub: '', item: 'SPECIALTY AND LOW VOLUME CANS PER HOUR', chemCode: '', totalCost: 387.39 }, '', 'op-h1']);
+  const again = await call('addRate', [{ group: 'Specialty / Low Volume / Setup', sub: '', item: 'SPECIALTY AND LOW VOLUME CANS PER HOUR', chemCode: '', totalCost: 387.39 }, '', 'op-h2']);
+  const hr = f.rows(SID, 'Litho Rate Table').filter((x) => x['Item'] === 'SPECIALTY AND LOW VOLUME CANS PER HOUR');
+  ok('hourly rate: added once as a specialty price ($387.39), not twice', a.ok && !again.ok && hr.length === 1 && hr[0]['Total Cost'] === 387.39 && hr[0]['Group'] === 'Specialty / Low Volume / Setup', [a, again, hr]);
+  const tbl = await call('getRateTable', []);
+  ok('hourly rate: on the Litho Costs price list', tbl.result.rows.some((x) => x.item === 'SPECIALTY AND LOW VOLUME CANS PER HOUR' && x.totalCost === 387.39));
+  const row = tbl.result.rows.filter((x) => x.item === 'SPECIALTY AND LOW VOLUME CANS PER HOUR')[0];
+  const up = await call('saveRates', [[{ row: row.row, group: row.group, sub: '', item: row.item, chemCode: '', appCost: 0, lineCost: 0, totalCost: 433.88 }], 'Jo', 'op-h3']);
+  ok('hourly rate: a raise saves like any specialty price (387.39 -> 433.88)', up.ok && f.rows(SID, 'Litho Rate Table').filter((x) => x['Item'] === 'SPECIALTY AND LOW VOLUME CANS PER HOUR')[0]['Total Cost'] === 433.88, up);
+  const tree = await call('getRateTree', []);
+  const all = [];
+  Object.keys(tree.result.tree).forEach((g) => Object.keys(tree.result.tree[g].items).forEach((s) => tree.result.tree[g].items[s].forEach((it) => all.push(it.item))));
+  ok('hourly rate: never offered as a coating on the floor', all.includes('WAX ONLY') && !all.includes('SPECIALTY AND LOW VOLUME CANS PER HOUR'), all);
+}
+
 console.log((fail ? '✗' : '✓') + ' worker_test: ' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

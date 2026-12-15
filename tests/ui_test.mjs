@@ -2287,7 +2287,7 @@ const base = {
   await page.click('[data-lcpass="2"]');
   ok('two passes: twice that, and what was typed is kept', (await page.inputValue('#lcNLine')) === '12.88' && (await page.inputValue('#lcNName')) === 'Gold Epoxy' && (await page.textContent('#lcNTot')) === '$20.15');
   await page.check('#lcNAll'); await page.click('#lcNSave'); await page.waitForTimeout(150);
-  const ar = calls.filter((c) => c.fn === 'addRate')[0];
+  const ar = calls.filter((c) => c.fn === 'addRate' && c.args[0].item !== 'SPECIALTY AND LOW VOLUME CANS PER HOUR')[0];
   ok('adds it (every size, 2 passes)', ar && ar.args[0].item === 'Gold Epoxy' && ar.args[0].group === '603X408' && ar.args[0].passes === 2 && ar.args[0].allSizes === true && ar.args[0].lineCost === 12.88, ar && ar.args);
   // a flat price
   await page.click('[data-lcsize="flat"]'); await page.click('[data-lcrow="5"]'); await page.waitForSelector('#lcTotal');
@@ -2359,15 +2359,23 @@ const base = {
     flat(10, 'SET UP CHARGE FOR COATING (per hour)', 422.26), flat(11, 'SET UP TWO COLOR PRESS (per pass)', 1152.97),
     flat(12, 'ADDITIONAL CHARGE - SMALL QTY (per print)', 355.44)];
   const { page, calls } = await boot(Object.assign({}, base, { getRateTable: () => R({ rows, flatGroup: 'Specialty / Low Volume / Setup' }),
+    addRate: (args) => { rows.push(flat(13, args[0].item, args[0].totalCost)); return R({ ok: true, added: 1 }); },
     getRateHistory: () => R({ since: '2025-06-01', log: [
+      { at: '2026-12-01 08:00:00', by: '', group: 'Specialty / Low Volume / Setup', sub: '', item: 'SPECIALTY AND LOW VOLUME CANS PER HOUR', what: 'Added', old: '', now: 387.39 },
       { at: '2025-06-01 08:00:00', by: 'Jo', group: 'Specialty / Low Volume / Setup', sub: '', item: 'SIZE', what: 'Total', old: 10, now: 11.2 },
       { at: '2026-03-04 09:15:00', by: 'Jo', group: 'Specialty / Low Volume / Setup', sub: '', item: 'WAX ONLY', what: 'Total', old: 7, now: 7.68 }] }) }));
   await page.evaluate(() => { window.__prints = []; window.print = () => window.__prints.push(document.getElementById('printArea').innerHTML); try { localStorage.removeItem('cscLcPrint'); } catch (e) {} });
   await page.click('#tileLitho'); await page.click('#tileLithoCosts'); await page.waitForSelector('#lcPrintOpen');
+  await page.waitForTimeout(300);
+  const hourAdds = calls.filter((c) => c.fn === 'addRate');
+  ok('hourly rate: added once to the specialty prices at $387.39 when missing', hourAdds.length === 1 && hourAdds[0].args[0].item === 'SPECIALTY AND LOW VOLUME CANS PER HOUR' && hourAdds[0].args[0].totalCost === 387.39
+    && hourAdds[0].args[0].group === 'Specialty / Low Volume / Setup' && /SPECIALTY AND LOW VOLUME CANS PER HOUR/.test(await page.textContent('#view')), hourAdds);
+  ok('hourly rate: a percentage raise raises it with the other specialty prices', await page.evaluate(() => { lcPct = { pct: 12, flat: true, app: false, line: false };
+    var p = lcPctPlan().filter(function (c) { return c.r.item === 'SPECIALTY AND LOW VOLUME CANS PER HOUR'; })[0]; lcPct = null; return !!p && p.totalCost === 433.88; }));
   await page.click('#lcPrintOpen'); await page.waitForSelector('#lcPrGo');
   await page.waitForTimeout(100);
-  ok('print: the title is the month the prices last changed, the line under it as on the tab', (await page.textContent('#lcPrMonth')) === 'March 2026 Litho Costs'
-    && (await page.inputValue('#lcPrTitle')) === 'SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39' && (await page.inputValue('#lcPrHv')) === 'HIGH VOLUME CANS LITHO 200.00HR.');
+  ok('print: the title is the month the prices last changed (adding the rate does not count), the line under it from the rate', (await page.textContent('#lcPrMonth')) === 'March 2026 Litho Costs'
+    && (await page.textContent('#lcPrTitle')) === 'SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39' && (await page.inputValue('#lcPrHv')) === 'HIGH VOLUME CANS LITHO 200.00HR.');
   ok('print: no percentage to fill in', !(await page.$('#lcPrPct')));
   await page.click('#lcPrGo'); await page.waitForTimeout(100);
   const sheet = async () => page.evaluate(() => {
@@ -2384,6 +2392,7 @@ const base = {
     && topTxt[1][0] === 'SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39'
     && JSON.stringify(topTxt[3]) === JSON.stringify(['SIZE', '', '$11.20', '', '', '']) && /\by\b/.test(top[3][2]), top.slice(0, 4));
   ok('print: no "cost increase" or % anywhere', !topTxt.some((r) => r.some((c) => /increase|%/.test(c))));
+  ok('print: the hourly rate is only in the line under the title, not in the price list', topTxt.filter((r) => r.some((c) => /SPECIALTY AND LOW VOLUME/.test(c))).length === 1);
   ok('print: the two-color list under its heading, ONE/TWO in column B', at('LITHO PRINTS TWO COLOR ') > 0 && JSON.stringify(topTxt[at('LITHO PRINTS TWO COLOR ') + 1].slice(1, 3)) === JSON.stringify(['ONE', '$20.68']), topTxt);
   ok('print: set-up charge as on the tab (price, Per Hour)', JSON.stringify(topTxt[at('SET UP CHARGE FOR COATING')].slice(1, 3)) === JSON.stringify(['$422.26', 'Per Hour']));
   ok('print: PER PASS in column B, the long name as on the tab', topTxt[at('SET UP TWO COLOR PRESS')][1] === 'PER PASS' && topTxt[at('SET UP TWO COLOR PRESS')][2] === '$1,152.97' && at('ADDITIONAL CHARGE PER PRT. FOR SMALL QUANTITY JOBS') > 0);
@@ -2395,15 +2404,16 @@ const base = {
   ok('print: DO NOT USE goes in the chem code column', sizeTxt[sz + 2][0].trim() === 'INSIDE OLEO BPA NON INTENT' && sizeTxt[sz + 2][1] === 'DO NOT USE', sizeTxt[sz + 2]);
   ok('print: no side notes', !sh.secs.some((sec) => sec.some((r) => r.some((c) => /FORMULA/.test(c)))));
   await page.click('#lcPrintOpen'); await page.waitForSelector('#lcPrGo');
-  await page.fill('#lcPrTitle', '2027 SPECIALTY AND LOW VOLUME CANS'); await page.waitForTimeout(100); await page.click('#lcPrGo'); await page.waitForTimeout(100);
+  await page.fill('#lcPrHv', 'HIGH VOLUME CANS LITHO 210.00HR.'); await page.waitForTimeout(100); await page.click('#lcPrGo'); await page.waitForTimeout(100);
   await page.click('#lcPrintOpen'); await page.waitForSelector('#lcPrGo');
-  ok('print: the line under the title is remembered (an old year in front is dropped)', (await page.inputValue('#lcPrTitle')) === 'SPECIALTY AND LOW VOLUME CANS' && (await page.evaluate(() => window.__prints.length)) === 2);
+  ok('print: the title over the sizes is remembered', (await page.inputValue('#lcPrHv')) === 'HIGH VOLUME CANS LITHO 210.00HR.' && (await page.evaluate(() => window.__prints.length)) === 2);
   await page.waitForSelector('#lcPrXlsx');
   const [xdl] = await Promise.all([page.waitForEvent('download'), page.click('#lcPrXlsx')]);
   const xbuf = (await import('fs')).readFileSync(await xdl.path()), xs = xbuf.toString('latin1');
   const xsheet = (xs.match(/<worksheet[\s\S]*?<\/worksheet>/) || [''])[0];
   ok('excel: downloads "March 2026 Litho Costs.xlsx" (a real Excel file)', xdl.suggestedFilename() === 'March 2026 Litho Costs.xlsx' && xs.slice(0, 2) === 'PK' && /xl\/workbook\.xml/.test(xs) && /<sheet name="Litho Costs"/.test(xs), xdl.suggestedFilename());
-  ok('excel: the title merged across the top, the specialty line under it', /<mergeCell ref="A1:F1"\/>/.test(xsheet) && /March 2026 Litho Costs/.test(xsheet) && />SPECIALTY AND LOW VOLUME CANS</.test(xsheet));
+  ok('excel: the title merged across the top, the specialty line under it', /<mergeCell ref="A1:F1"\/>/.test(xsheet) && /March 2026 Litho Costs/.test(xsheet) && /SPECIALTY AND LOW VOLUME CANS  PER HOUR \$387\.39/.test(xsheet));
+  ok('excel: the hourly rate goes up with the cost increase % (F7)', xsheet.includes('<f>&quot;SPECIALTY AND LOW VOLUME CANS  PER HOUR &quot;&amp;TEXT(ROUND(387.39*(1+$F$7),2),&quot;$#,##0.00&quot;)</f>'), (xsheet.match(/<c r="A2"[\s\S]*?<\/c>/) || [])[0]);
   ok('excel: the price-increase formulas as on the tab (cost increase % in F7)', /<f>SUM\(C4\*\$F\$7\)<\/f>/.test(xsheet) && /<f>SUM\(C4\+D4\)<\/f>/.test(xsheet) && /cost increase/.test(xsheet), xsheet.slice(0, 1500));
   const setupRef = (xsheet.match(/<f>\$B\$(\d+)\/65\.592<\/f>/) || [])[1];
   ok('excel: line cost is a formula from the set-up charge, total = app + line', !!setupRef && new RegExp('<c r="B' + setupRef + '"[^>]*><v>422\\.26</v>').test(xsheet) && /<f>SUM\(C\d+:D\d+\)<\/f>/.test(xsheet), setupRef);

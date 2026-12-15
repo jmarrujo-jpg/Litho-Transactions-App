@@ -122,6 +122,9 @@ const DEFAULT_RECEIVER_FOLDER = '18PRmpTAcNgjmcjQ3_hELRHcsPkYGND98';
 const DRIVE_BATCH = 25;   // Drive calls for searching per request (Free plan: 50 calls per request)
 
 const ADDON_SOURCE_GROUP = 'Specialty / Low Volume / Setup';
+// The specialty / low volume hourly rate: kept with the specialty prices so a percentage raise
+// raises it too, but it is a rate, not a coating — never offered on the floor.
+const HOUR_RATE_ITEM = 'SPECIALTY AND LOW VOLUME CANS PER HOUR';
 const ADDON_ITEM_NAMES = ['SIZE', 'ENAMEL ONE SIDE', 'WHITE BASE COAT',
   'VARNISH WET-STANDARD', 'VARNISH WET-PEBBLE', 'VARNISH DRY-STANDARD', 'VARNISH DRY-PEBBLE', 'WAX ONLY',
   'LITHO PRINT SINGLE COLOR - ONE', 'LITHO PRINT SINGLE COLOR - TWO', 'LITHO PRINT SINGLE COLOR - THREE',
@@ -842,6 +845,7 @@ async function getRateTree(sheets) {
   const groups = []; const tree = {};
   rows.forEach((r) => {
     const group = r['Group']; if (!group) return;
+    if (String(r['Item'] || '').trim().toUpperCase() === HOUR_RATE_ITEM) return;
     if (!tree[group]) { tree[group] = { subs: [], items: {} }; groups.push(group); }
     const node = tree[group];
     const subKey = r['Sub-Variant'] || '';

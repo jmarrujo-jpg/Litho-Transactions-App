@@ -238,7 +238,7 @@
     <div class="dept" id="deptLabel"></div>
     <div class="header-right">
       <button id="backBtn" style="display:none">&larr; Back</button>
-      <span class="version" id="appVersion">v1.128.0</span>
+      <span class="version" id="appVersion">v1.129.0</span>
     </div>
   </header>
   <div class="tabbar" id="tabbar">
@@ -5582,7 +5582,7 @@
   function lcLoad() {
     google.script.run.withSuccessHandler(function (res) {
       lcData = res || { rows: [], flatGroup: '' };
-      if (state.view === 'lithoCosts') renderLithoCosts();
+      if (state.view === 'lithoCosts') { renderLithoCosts(); lcEnsureHour(); }
     }).withFailureHandler(function (err) {
       if (state.view === 'lithoCosts') document.getElementById('view').innerHTML = '<div class="card empty">Could not load the costs: ' + esc(err.message) + '</div>';
     }).getRateTable();
@@ -5857,14 +5857,30 @@
   }
   // When the prices on screen were last changed: the past date shown, else the newest logged change.
   function lcChangedAt(log) {
+    log = (log || []).filter(function (c) { return !(c.what === 'Added' && lcIsHour(c)); });   // adding the hourly rate is not a price change
     if (lcPast()) { var before = (log || []).filter(function (c) { return c.at <= lcHist.date; }); return before.length ? before[before.length - 1].at : lcHist.date; }
     return log && log.length ? log[log.length - 1].at : '';
+  }
+  // The specialty / low volume hourly rate is a specialty price (so a percentage raise raises it),
+  // shown on the line under the month title. Added once with its first price if it is missing.
+  var LC_HOUR_ITEM = 'SPECIALTY AND LOW VOLUME CANS PER HOUR', LC_HOUR_START = 387.39, lcHourAdding = false;
+  function lcIsHour(x) { return String((x && x.item) || '').trim().toUpperCase() === LC_HOUR_ITEM; }
+  function lcHourRate(rows, flatGroup) {
+    var h = (rows || []).filter(function (x) { return x.group === flatGroup && lcIsHour(x); })[0];
+    return h ? Number(h.totalCost) || 0 : LC_HOUR_START;
+  }
+  function lcHourLine(rate) { return 'SPECIALTY AND LOW VOLUME CANS  PER HOUR $' + (Number(rate) || 0).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+  function lcEnsureHour() {
+    if (!FULL_APP || lcHourAdding || !lcData || !lcData.flatGroup || lcData.rows.some(function (x) { return x.group === lcData.flatGroup && lcIsHour(x); })) return;
+    lcHourAdding = true;
+    google.script.run.withSuccessHandler(function () { if (state.view === 'lithoCosts' && !lcPrint && !lcPct && !lcNs && !lcEdit && !lcAdd) lcLoad(); })
+      .withFailureHandler(function () {})
+      .addRate({ group: lcData.flatGroup, sub: '', item: LC_HOUR_ITEM, chemCode: '', totalCost: LC_HOUR_START }, lastOperator || '', newOpId());
   }
   function lcPrintSaved() {
     var d = {};
     try { d = JSON.parse(localStorage.getItem('cscLcPrint') || '{}') || {}; } catch (e) { d = {}; }
-    return { title: d.title ? String(d.title).replace(/^\s*\d{4}\s+/, '') : 'SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39',
-      hv: d.hv || 'HIGH VOLUME CANS LITHO 200.00HR.', changed: null };
+    return { hv: d.hv || 'HIGH VOLUME CANS LITHO 200.00HR.', changed: null };
   }
   function lcPrintPanelHtml() {
     var o = lcPrint;
@@ -5875,7 +5891,9 @@
         : L('Prints today\'s prices, laid out like the Litho Costs tab.', 'Imprime los precios de hoy, como la pestaña Litho Costs.')) + '</div>' +
       '<div style="margin-bottom:8px"><div class="sub">' + esc(L('Title (the month the prices were last changed)', 'Título (el mes del último cambio de precios)')) + '</div>' +
         '<div id="lcPrMonth" style="font-size:18px;font-weight:700">' + (o.changed == null ? esc(L('Checking…', 'Revisando…')) : esc(lcMonthTitle(o.changed))) + '</div></div>' +
-      '<div class="field"><label>' + esc(L('Line under the title', 'Línea bajo el título')) + '</label><input id="lcPrTitle" autocomplete="off" value="' + esc(o.title) + '"></div>' +
+      '<div style="margin-bottom:8px"><div class="sub">' + esc(L('Line under the title', 'Línea bajo el título')) + '</div>' +
+        '<div id="lcPrTitle" style="font-size:16px;font-weight:700">' + esc(lcHourLine(lcHourRate(lcRows(), lcData.flatGroup))) + '</div>' +
+        '<div class="sub">' + esc(L('The rate is with the specialty prices: a percentage raise raises it too.', 'La tarifa está con los precios especiales: un aumento por porcentaje también la sube.')) + '</div></div>' +
       '<div class="field"><label>' + esc(L('Title over the sizes', 'Título sobre los tamaños')) + '</label><input id="lcPrHv" autocomplete="off" value="' + esc(o.hv) + '"></div>' +
       '<div class="row" style="gap:8px"><button class="btn secondary" id="lcPrCancel">' + esc(L('Cancel', 'Cancelar')) + '</button>' +
       '<button class="btn success" id="lcPrGo" style="flex:1">🖨 ' + esc(L('Print', 'Imprimir')) + '</button></div>' +
@@ -5898,20 +5916,20 @@
     if (!go) return;
     document.getElementById('lcPrCancel').onclick = function () { lcPrint = null; renderLithoCosts(); };
     go.onclick = function () {
-      lcPrint.title = document.getElementById('lcPrTitle').value; lcPrint.hv = document.getElementById('lcPrHv').value;
-      try { localStorage.setItem('cscLcPrint', JSON.stringify({ title: lcPrint.title, hv: lcPrint.hv })); } catch (e) {}
+      lcPrint.hv = document.getElementById('lcPrHv').value;
+      try { localStorage.setItem('cscLcPrint', JSON.stringify({ hv: lcPrint.hv })); } catch (e) {}
       if (lcPrint.changed == null) { toast(L('One moment — checking when the prices changed', 'Un momento — revisando la fecha')); return; }
-      document.getElementById('printArea').innerHTML = lcPrintSheetHtml(lcRows(), lcData.flatGroup, lcMonthTitle(lcPrint.changed), lcPrint.title, lcPrint.hv);
+      document.getElementById('printArea').innerHTML = lcPrintSheetHtml(lcRows(), lcData.flatGroup, lcMonthTitle(lcPrint.changed), lcPrint.hv);
       window.print();
       lcPrint = null; renderLithoCosts();
     };
     document.getElementById('lcPrXlsx').onclick = function () {
-      lcPrint.title = document.getElementById('lcPrTitle').value; lcPrint.hv = document.getElementById('lcPrHv').value;
-      try { localStorage.setItem('cscLcPrint', JSON.stringify({ title: lcPrint.title, hv: lcPrint.hv })); } catch (e) {}
+      lcPrint.hv = document.getElementById('lcPrHv').value;
+      try { localStorage.setItem('cscLcPrint', JSON.stringify({ hv: lcPrint.hv })); } catch (e) {}
       if (lcPrint.changed == null) { toast(L('One moment — checking when the prices changed', 'Un momento — revisando la fecha')); return; }
       var heading = lcMonthTitle(lcPrint.changed);
       try {
-        var bytes = lcXlsxBytes(lcRows(), lcData.flatGroup, heading, lcPrint.title, lcPrint.hv);
+        var bytes = lcXlsxBytes(lcRows(), lcData.flatGroup, heading, lcPrint.hv);
         var a = document.createElement('a');
         a.href = URL.createObjectURL(new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
         a.download = heading + '.xlsx';
@@ -5926,7 +5944,9 @@
     'SMALL QUANTITY PRINT JOB (PER PASS)': ['SMALL QUANTITY PRINT JOBS', 'PER PASS'],
     'ADDITIONAL CHARGE - SMALL QTY (PER PRINT)': ['ADDITIONAL CHARGE PER PRT. FOR SMALL QUANTITY JOBS', '']
   };
-  function lcPrintSheetHtml(rows, flatGroup, heading, title, hv) {
+  function lcPrintSheetHtml(rows, flatGroup, heading, hv) {
+    var title = lcHourLine(lcHourRate(rows, flatGroup));
+    rows = rows.filter(function (x) { return !(x.group === flatGroup && lcIsHour(x)); });
     var m = function (n) { return '$' + (Number(n) || 0).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ','); };
     var sections = [], out = [];
     var row = function (cells, cls) {   // cells: [A, B, C, D, E, F] as [text, class]
@@ -6013,7 +6033,9 @@
   // E = C + D. Set-up charge for coating in B. Each size: Application (C, orange), Line
   // D = set-up charge ÷ BB per hour × passes (blue), Total F = C + D (green). Page breaks keep each
   // table on one page. Built here as a plain .xlsx (no library needed).
-  function lcXlsxBytes(rows, flatGroup, heading, title, hv) {
+  function lcXlsxBytes(rows, flatGroup, heading, hv) {
+    var hourRate = lcHourRate(rows, flatGroup);
+    rows = rows.filter(function (x) { return !(x.group === flatGroup && lcIsHour(x)); });
     var cells = {}, styles = [], styleIx = {}, merges = ['A1:F1'], sections = [];
     var S = {   // [font, fill, border, numFmt, align, wrap]  fonts: 0 Arial 10, 1 bold, 2 bold 12, 3 bold 14, 4 bold 8, 5 red
       txt: [0, 0, 0, 0, '', 0], b: [1, 0, 0, 0, '', 0], b12: [2, 0, 0, 0, '', 0], h14: [3, 0, 0, 0, 'center', 0], sm: [4, 0, 0, 0, '', 0],
@@ -6037,9 +6059,11 @@
       else other.push(x);
     });
     put('A' + next(), heading, 'h14');
-    put('A' + next(), title, 'b12');
+    var titleRow = next();
     next();
     var first = r + 1, pct = 'F' + (first + 3);
+    // The hourly rate goes up with the cost increase % like every other price.
+    put('A' + titleRow, lcHourLine(hourRate), 'b12', '"SPECIALTY AND LOW VOLUME CANS  PER HOUR "&TEXT(ROUND(' + hourRate + '*(1+$F$' + (first + 3) + '),2),"$#,##0.00")');
     put('F' + (first + 1), 'cost increase ', 'red'); put('F' + (first + 2), 'of', 'red'); put(pct, 0, 'redPct');
     var pctRef = '$F$' + (first + 3);
     var priceRow = function (aText, aSt, bText, bSt, price, times) {
@@ -6114,6 +6138,7 @@
     var sheetData = Object.keys(byRow).map(Number).sort(function (a, b) { return a - b; }).map(function (n) {
       var cs = byRow[n].sort(function (a, b) { return a.c < b.c ? -1 : 1; }).map(function (o) {
         var c = o.cell, st = c.s ? ' s="' + c.s + '"' : '';
+        if (c.f && typeof c.v === 'string') return '<c r="' + o.ref + '"' + st + ' t="str"><f>' + X(c.f) + '</f><v>' + X(c.v) + '</v></c>';
         if (c.f) return '<c r="' + o.ref + '"' + st + '><f>' + X(c.f) + '</f><v>' + (Number(c.v) || 0) + '</v></c>';
         if (typeof c.v === 'number') return '<c r="' + o.ref + '"' + st + '><v>' + c.v + '</v></c>';
         if (c.v === '' || c.v == null) return '<c r="' + o.ref + '"' + st + '/>';
