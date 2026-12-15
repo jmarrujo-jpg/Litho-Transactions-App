@@ -238,7 +238,7 @@
     <div class="dept" id="deptLabel"></div>
     <div class="header-right">
       <button id="backBtn" style="display:none">&larr; Back</button>
-      <span class="version" id="appVersion">v1.124.0</span>
+      <span class="version" id="appVersion">v1.125.0</span>
     </div>
   </header>
   <div class="tabbar" id="tabbar">
@@ -5847,12 +5847,24 @@
   // Columns A–F as on the tab: the specialty / print / set-up prices (price in yellow); then each
   // size with Application (orange), Line (blue) and Total (green). The side notes are left off.
   // Each table is kept on one page. Prints the prices shown (today's, or a past date).
+  // The sheet's heading: "<Month Year> Litho Costs" — when the prices printed were last changed —
+  // then the editable "SPECIALTY AND LOW VOLUME CANS PER HOUR …" line under it.
+  var LC_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  function lcMonthTitle(at) {
+    var m = /^(\d{4})-(\d{2})/.exec(String(at || ''));
+    var d = new Date(), y = m ? m[1] : String(d.getFullYear()), mo = m ? Number(m[2]) - 1 : d.getMonth();
+    return LC_MONTHS[mo] + ' ' + y + ' Litho Costs';
+  }
+  // When the prices on screen were last changed: the past date shown, else the newest logged change.
+  function lcChangedAt(log) {
+    if (lcPast()) { var before = (log || []).filter(function (c) { return c.at <= lcHist.date; }); return before.length ? before[before.length - 1].at : lcHist.date; }
+    return log && log.length ? log[log.length - 1].at : '';
+  }
   function lcPrintSaved() {
     var d = {};
     try { d = JSON.parse(localStorage.getItem('cscLcPrint') || '{}') || {}; } catch (e) { d = {}; }
-    var y = String(new Date().getFullYear());
-    return { title: d.title ? String(d.title).replace(/^\d{4}/, y) : y + ' SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39',
-      hv: d.hv || 'HIGH VOLUME CANS LITHO 200.00HR.' };
+    return { title: d.title ? String(d.title).replace(/^\s*\d{4}\s+/, '') : 'SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39',
+      hv: d.hv || 'HIGH VOLUME CANS LITHO 200.00HR.', changed: null };
   }
   function lcPrintPanelHtml() {
     var o = lcPrint;
@@ -5861,21 +5873,34 @@
       '<div class="sub" style="font-size:15px;margin-bottom:8px">' + esc(lcPast()
         ? L('Prints the prices from ' + lcHist.date.slice(0, 16) + ', laid out like the Litho Costs tab.', 'Imprime los precios del ' + lcHist.date.slice(0, 16) + ', como la pestaña Litho Costs.')
         : L('Prints today\'s prices, laid out like the Litho Costs tab.', 'Imprime los precios de hoy, como la pestaña Litho Costs.')) + '</div>' +
-      '<div class="field"><label>' + esc(L('Title at the top', 'Título de arriba')) + '</label><input id="lcPrTitle" autocomplete="off" value="' + esc(o.title) + '"></div>' +
+      '<div style="margin-bottom:8px"><div class="sub">' + esc(L('Title (the month the prices were last changed)', 'Título (el mes del último cambio de precios)')) + '</div>' +
+        '<div id="lcPrMonth" style="font-size:18px;font-weight:700">' + (o.changed == null ? esc(L('Checking…', 'Revisando…')) : esc(lcMonthTitle(o.changed))) + '</div></div>' +
+      '<div class="field"><label>' + esc(L('Line under the title', 'Línea bajo el título')) + '</label><input id="lcPrTitle" autocomplete="off" value="' + esc(o.title) + '"></div>' +
       '<div class="field"><label>' + esc(L('Title over the sizes', 'Título sobre los tamaños')) + '</label><input id="lcPrHv" autocomplete="off" value="' + esc(o.hv) + '"></div>' +
       '<div class="row" style="gap:8px"><button class="btn secondary" id="lcPrCancel">' + esc(L('Cancel', 'Cancelar')) + '</button>' +
       '<button class="btn success" id="lcPrGo" style="flex:1">🖨 ' + esc(L('Print', 'Imprimir')) + '</button></div></div>';
   }
   function bindLcPrint() {
     var open = document.getElementById('lcPrintOpen');
-    if (open) open.onclick = function () { lcPrint = lcPrintSaved(); lcPct = null; renderLithoCosts(); };
+    if (open) open.onclick = function () {
+      lcPrint = lcPrintSaved(); lcPct = null; lcNs = null;
+      var mine = lcPrint, done = function (log) {
+        if (lcPrint !== mine) return;
+        mine.changed = lcChangedAt(log) || '';
+        var el = document.getElementById('lcPrMonth'); if (el) el.textContent = lcMonthTitle(mine.changed);
+      };
+      if (lcHist && lcHist.log) { renderLithoCosts(); done(lcHist.log); return; }
+      renderLithoCosts();
+      google.script.run.withSuccessHandler(function (res) { done((res && res.log) || []); }).withFailureHandler(function () { done([]); }).getRateHistory();
+    };
     var go = document.getElementById('lcPrGo');
     if (!go) return;
     document.getElementById('lcPrCancel').onclick = function () { lcPrint = null; renderLithoCosts(); };
     go.onclick = function () {
       lcPrint.title = document.getElementById('lcPrTitle').value; lcPrint.hv = document.getElementById('lcPrHv').value;
       try { localStorage.setItem('cscLcPrint', JSON.stringify({ title: lcPrint.title, hv: lcPrint.hv })); } catch (e) {}
-      document.getElementById('printArea').innerHTML = lcPrintSheetHtml(lcRows(), lcData.flatGroup, lcPrint.title, lcPrint.hv);
+      if (lcPrint.changed == null) { toast(L('One moment — checking when the prices changed', 'Un momento — revisando la fecha')); return; }
+      document.getElementById('printArea').innerHTML = lcPrintSheetHtml(lcRows(), lcData.flatGroup, lcMonthTitle(lcPrint.changed), lcPrint.title, lcPrint.hv);
       window.print();
       lcPrint = null; renderLithoCosts();
     };
@@ -5885,7 +5910,7 @@
     'SMALL QUANTITY PRINT JOB (PER PASS)': ['SMALL QUANTITY PRINT JOBS', 'PER PASS'],
     'ADDITIONAL CHARGE - SMALL QTY (PER PRINT)': ['ADDITIONAL CHARGE PER PRT. FOR SMALL QUANTITY JOBS', '']
   };
-  function lcPrintSheetHtml(rows, flatGroup, title, hv) {
+  function lcPrintSheetHtml(rows, flatGroup, heading, title, hv) {
     var m = function (n) { return '$' + (Number(n) || 0).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ','); };
     var sections = [], out = [];
     var row = function (cells, cls) {   // cells: [A, B, C, D, E, F] as [text, class]
@@ -5904,6 +5929,7 @@
       else if (LC_SETUP_NAMES[n] || /\(PER [A-Z]+\)$/.test(n) || /^SET ?UP /.test(n)) setup.push(r);
       else other.push(r);
     });
+    row([[heading, 'b t14 nw']]);
     row([[title, 'b t12 nw']]);
     blank();
     other.forEach(function (r) { priceRow(r.item, '', r.totalCost); });
@@ -5955,7 +5981,7 @@
         ' color: #000; -webkit-print-color-adjust: exact; print-color-adjust: exact; }' +
       T + ' td.nw { overflow: visible; }' +
       T + ' td.b { font-weight: bold; } ' + T + ' td.r { text-align: right; } ' + T + ' td.c { text-align: center; }' +
-      T + ' td.t12 { font-size: 12pt; } ' + T + ' td.sm { font-size: 8pt; } ' + T + ' td.hd { font-size: 8pt; white-space: normal; line-height: 1.1; }' +
+      T + ' td.t12 { font-size: 12pt; } ' + T + ' td.t14 { font-size: 14pt; height: 18pt; } ' + T + ' td.sm { font-size: 8pt; } ' + T + ' td.hd { font-size: 8pt; white-space: normal; line-height: 1.1; }' +
       T + ' td.y { background: #ffff99; } ' + T + ' td.o { background: #ffcc00; } ' + T + ' td.bl { background: #00ccff; }' +
       T + ' td.g { background: #00ff00; } ' + T + ' td.gh { background: #99cc00; }' +
       T + ' tr.ul td { border-bottom: 0.75pt solid #000; }' +
@@ -6084,14 +6110,14 @@
     var p = function (t) { return '<p style="margin:8px 0">' + t + '</p>'; };
     return '<details class="card" id="lcHow" style="margin-bottom:10px"><summary style="cursor:pointer;font-weight:700;font-size:16px">ⓘ ' + esc(L('How these prices are worked out', 'Cómo se calculan estos precios')) + '</summary>' +
       '<div class="sub" style="font-size:15px;color:var(--ink)">' +
-      p('<b>' + esc(L('Once a year every price goes up by the same percentage.', 'Una vez al año todos los precios suben el mismo porcentaje.')) + '</b> ' +
-        esc(L('The percentage comes from the annual statement:', 'El porcentaje sale del estado anual:'))) +
+      p('<b>' + esc(L('Prices go up about once a year, but not by the same percentage every year.', 'Los precios suben más o menos una vez al año, pero no el mismo porcentaje cada año.')) + '</b> ' +
+        esc(L('Each year\'s percentage is worked out from that year\'s annual statement:', 'El porcentaje de cada año sale del estado anual de ese año:'))) +
       '<ol style="margin:4px 0 8px 20px;padding:0"><li>' + esc(L('Total cost of goods manufactured', 'Costo total de bienes manufacturados')) + '</li><li>' +
         esc(L('minus direct labor', 'menos mano de obra directa')) + '</li><li>' + esc(L('÷ the hours Metal Dec operated = the cost of one hour.', '÷ las horas que operó Metal Dec = el costo de una hora.')) + '</li></ol>' +
       p(esc(L('Compare it with the year before. Example: $1,783,072 ÷ 2,000 hours = $891.54 an hour; 2020 was $817.87, and $891.54 ÷ $817.87 = 1.09, so a 9% increase. For 2025 the report wasn\'t in yet, so 12% was estimated.',
         'Compárelo con el año anterior. Ejemplo: $1,783,072 ÷ 2,000 horas = $891.54 la hora; 2020 fue $817.87, y $891.54 ÷ $817.87 = 1.09, o sea 9% más. Para 2025 se estimó 12%.'))) +
       p('<b>' + esc(L('Specialty, print and set-up prices', 'Precios especiales, de impresión y de preparación')) + '</b> — ' +
-        esc(L('last year\'s price × (1 + the percentage). Example: $377.02 × 1.12 = $422.26 for the set-up charge for coating.', 'el precio del año pasado × (1 + el porcentaje). Ejemplo: $377.02 × 1.12 = $422.26.'))) +
+        esc(L('last year\'s price × (1 + this year\'s percentage). Example with 12%: $377.02 × 1.12 = $422.26 for the set-up charge for coating.', 'el precio del año pasado × (1 + el porcentaje de este año). Ejemplo con 12%: $377.02 × 1.12 = $422.26.'))) +
       p('<b>' + esc(L('Line cost', 'Costo de línea')) + '</b> — ' + esc(L('the set-up charge for coating (' + rate + ' an hour) ÷ the size\'s BB per hour, for each pass. A size that runs more sheets an hour costs less on the line. Two-pass coatings (Full Enamel, Double) cost twice.',
         'el cargo de preparación (' + rate + ' la hora) ÷ los BB por hora del tamaño, por pasada. Los de dos pasadas cuestan el doble.')) +
         (su && ex ? ' ' + esc(L('Example: ' + lcMoney(su.totalCost) + ' ÷ ' + ex.bbph + ' = ' + lcMoney(su.totalCost / ex.bbph) + ' (' + ex.group + ' ' + ex.sub + ').',

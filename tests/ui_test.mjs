@@ -2358,12 +2358,16 @@ const base = {
     flat(8, 'LITHO PRINT TWO COLOR - ONE', 20.68), flat(9, 'LITHO PRINT TWO COLOR - TWO', 20.68),
     flat(10, 'SET UP CHARGE FOR COATING (per hour)', 422.26), flat(11, 'SET UP TWO COLOR PRESS (per pass)', 1152.97),
     flat(12, 'ADDITIONAL CHARGE - SMALL QTY (per print)', 355.44)];
-  const { page, calls } = await boot(Object.assign({}, base, { getRateTable: () => R({ rows, flatGroup: 'Specialty / Low Volume / Setup' }) }));
+  const { page, calls } = await boot(Object.assign({}, base, { getRateTable: () => R({ rows, flatGroup: 'Specialty / Low Volume / Setup' }),
+    getRateHistory: () => R({ since: '2025-06-01', log: [
+      { at: '2025-06-01 08:00:00', by: 'Jo', group: 'Specialty / Low Volume / Setup', sub: '', item: 'SIZE', what: 'Total', old: 10, now: 11.2 },
+      { at: '2026-03-04 09:15:00', by: 'Jo', group: 'Specialty / Low Volume / Setup', sub: '', item: 'WAX ONLY', what: 'Total', old: 7, now: 7.68 }] }) }));
   await page.evaluate(() => { window.__prints = []; window.print = () => window.__prints.push(document.getElementById('printArea').innerHTML); try { localStorage.removeItem('cscLcPrint'); } catch (e) {} });
   await page.click('#tileLitho'); await page.click('#tileLithoCosts'); await page.waitForSelector('#lcPrintOpen');
   await page.click('#lcPrintOpen'); await page.waitForSelector('#lcPrGo');
-  const yr = String(new Date().getFullYear());
-  ok('print: the titles start as on the tab, with this year', (await page.inputValue('#lcPrTitle')) === yr + ' SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39' && (await page.inputValue('#lcPrHv')) === 'HIGH VOLUME CANS LITHO 200.00HR.');
+  await page.waitForTimeout(100);
+  ok('print: the title is the month the prices last changed, the line under it as on the tab', (await page.textContent('#lcPrMonth')) === 'March 2026 Litho Costs'
+    && (await page.inputValue('#lcPrTitle')) === 'SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39' && (await page.inputValue('#lcPrHv')) === 'HIGH VOLUME CANS LITHO 200.00HR.');
   ok('print: no percentage to fill in', !(await page.$('#lcPrPct')));
   await page.click('#lcPrGo'); await page.waitForTimeout(100);
   const sheet = async () => page.evaluate(() => {
@@ -2376,8 +2380,9 @@ const base = {
   const at = (a) => topTxt.findIndex((r) => r[0] === a);
   ok('print: one sheet printed', (await page.evaluate(() => window.__prints.length)) === 1);
   ok('print: one table for the top, one for each size, each kept on one page', sh.secs.length === 2 && sh.tables === 2 && /\.lcsec \{ break-inside: avoid; page-break-inside: avoid/.test(sh.css), sh.secs.length);
-  ok('print: the title, then each price once (yellow), no increase columns', topTxt[0][0] === yr + ' SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39'
-    && JSON.stringify(topTxt[2]) === JSON.stringify(['SIZE', '', '$11.20', '', '', '']) && /\by\b/.test(top[2][2]), top.slice(0, 4));
+  ok('print: "March 2026 Litho Costs", the specialty line under it, then each price once (yellow)', topTxt[0][0] === 'March 2026 Litho Costs' && /t14/.test(top[0][0])
+    && topTxt[1][0] === 'SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39'
+    && JSON.stringify(topTxt[3]) === JSON.stringify(['SIZE', '', '$11.20', '', '', '']) && /\by\b/.test(top[3][2]), top.slice(0, 4));
   ok('print: no "cost increase" or % anywhere', !topTxt.some((r) => r.some((c) => /increase|%/.test(c))));
   ok('print: the two-color list under its heading, ONE/TWO in column B', at('LITHO PRINTS TWO COLOR ') > 0 && JSON.stringify(topTxt[at('LITHO PRINTS TWO COLOR ') + 1].slice(1, 3)) === JSON.stringify(['ONE', '$20.68']), topTxt);
   ok('print: set-up charge as on the tab (price, Per Hour)', JSON.stringify(topTxt[at('SET UP CHARGE FOR COATING')].slice(1, 3)) === JSON.stringify(['$422.26', 'Per Hour']));
@@ -2390,9 +2395,10 @@ const base = {
   ok('print: DO NOT USE goes in the chem code column', sizeTxt[sz + 2][0].trim() === 'INSIDE OLEO BPA NON INTENT' && sizeTxt[sz + 2][1] === 'DO NOT USE', sizeTxt[sz + 2]);
   ok('print: no side notes', !sh.secs.some((sec) => sec.some((r) => r.some((c) => /FORMULA/.test(c)))));
   await page.click('#lcPrintOpen'); await page.waitForSelector('#lcPrGo');
-  await page.fill('#lcPrTitle', '2027 SPECIALTY AND LOW VOLUME CANS'); await page.click('#lcPrGo'); await page.waitForTimeout(100);
+  await page.fill('#lcPrTitle', '2027 SPECIALTY AND LOW VOLUME CANS'); await page.waitForTimeout(100); await page.click('#lcPrGo'); await page.waitForTimeout(100);
   await page.click('#lcPrintOpen'); await page.waitForSelector('#lcPrGo');
-  ok('print: the titles are remembered (year kept current)', (await page.inputValue('#lcPrTitle')) === yr + ' SPECIALTY AND LOW VOLUME CANS' && (await page.evaluate(() => window.__prints.length)) === 2);
+  ok('print: the line under the title is remembered (an old year in front is dropped)', (await page.inputValue('#lcPrTitle')) === 'SPECIALTY AND LOW VOLUME CANS' && (await page.evaluate(() => window.__prints.length)) === 2);
+  ok('how prices are worked out: the percentage is not the same every year', /not by the same percentage every year/.test(await page.textContent('#lcHow')) && !/every price goes up by the same percentage/.test(await page.textContent('#lcHow')));
   ok('print: no page errors', !calls.some((c) => c.fn === '__pageerror'), calls.filter((c) => c.fn === '__pageerror'));
   await page.close();
 }
