@@ -2398,6 +2398,16 @@ const base = {
   await page.fill('#lcPrTitle', '2027 SPECIALTY AND LOW VOLUME CANS'); await page.waitForTimeout(100); await page.click('#lcPrGo'); await page.waitForTimeout(100);
   await page.click('#lcPrintOpen'); await page.waitForSelector('#lcPrGo');
   ok('print: the line under the title is remembered (an old year in front is dropped)', (await page.inputValue('#lcPrTitle')) === 'SPECIALTY AND LOW VOLUME CANS' && (await page.evaluate(() => window.__prints.length)) === 2);
+  await page.waitForSelector('#lcPrXlsx');
+  const [xdl] = await Promise.all([page.waitForEvent('download'), page.click('#lcPrXlsx')]);
+  const xbuf = (await import('fs')).readFileSync(await xdl.path()), xs = xbuf.toString('latin1');
+  const xsheet = (xs.match(/<worksheet[\s\S]*?<\/worksheet>/) || [''])[0];
+  ok('excel: downloads "March 2026 Litho Costs.xlsx" (a real Excel file)', xdl.suggestedFilename() === 'March 2026 Litho Costs.xlsx' && xs.slice(0, 2) === 'PK' && /xl\/workbook\.xml/.test(xs) && /<sheet name="Litho Costs"/.test(xs), xdl.suggestedFilename());
+  ok('excel: the title merged across the top, the specialty line under it', /<mergeCell ref="A1:F1"\/>/.test(xsheet) && /March 2026 Litho Costs/.test(xsheet) && />SPECIALTY AND LOW VOLUME CANS</.test(xsheet));
+  ok('excel: the price-increase formulas as on the tab (cost increase % in F7)', /<f>SUM\(C4\*\$F\$7\)<\/f>/.test(xsheet) && /<f>SUM\(C4\+D4\)<\/f>/.test(xsheet) && /cost increase/.test(xsheet), xsheet.slice(0, 1500));
+  const setupRef = (xsheet.match(/<f>\$B\$(\d+)\/65\.592<\/f>/) || [])[1];
+  ok('excel: line cost is a formula from the set-up charge, total = app + line', !!setupRef && new RegExp('<c r="B' + setupRef + '"[^>]*><v>422\\.26</v>').test(xsheet) && /<f>SUM\(C\d+:D\d+\)<\/f>/.test(xsheet), setupRef);
+  await page.click('#lcPrCancel');
   ok('how prices are worked out: the percentage is not the same every year', /not by the same percentage every year/.test(await page.textContent('#lcHow')) && !/every price goes up by the same percentage/.test(await page.textContent('#lcHow')));
   ok('print: no page errors', !calls.some((c) => c.fn === '__pageerror'), calls.filter((c) => c.fn === '__pageerror'));
   await page.close();

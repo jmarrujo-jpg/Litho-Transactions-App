@@ -238,7 +238,7 @@
     <div class="dept" id="deptLabel"></div>
     <div class="header-right">
       <button id="backBtn" style="display:none">&larr; Back</button>
-      <span class="version" id="appVersion">v1.127.0</span>
+      <span class="version" id="appVersion">v1.128.0</span>
     </div>
   </header>
   <div class="tabbar" id="tabbar">
@@ -5878,7 +5878,8 @@
       '<div class="field"><label>' + esc(L('Line under the title', 'Línea bajo el título')) + '</label><input id="lcPrTitle" autocomplete="off" value="' + esc(o.title) + '"></div>' +
       '<div class="field"><label>' + esc(L('Title over the sizes', 'Título sobre los tamaños')) + '</label><input id="lcPrHv" autocomplete="off" value="' + esc(o.hv) + '"></div>' +
       '<div class="row" style="gap:8px"><button class="btn secondary" id="lcPrCancel">' + esc(L('Cancel', 'Cancelar')) + '</button>' +
-      '<button class="btn success" id="lcPrGo" style="flex:1">🖨 ' + esc(L('Print', 'Imprimir')) + '</button></div></div>';
+      '<button class="btn success" id="lcPrGo" style="flex:1">🖨 ' + esc(L('Print', 'Imprimir')) + '</button></div>' +
+      '<button class="btn secondary" id="lcPrXlsx" style="width:100%;margin-top:8px">📊 ' + esc(L('Download as Excel (with the formulas)', 'Descargar en Excel (con las fórmulas)')) + '</button></div>';
   }
   function bindLcPrint() {
     var open = document.getElementById('lcPrintOpen');
@@ -5903,6 +5904,21 @@
       document.getElementById('printArea').innerHTML = lcPrintSheetHtml(lcRows(), lcData.flatGroup, lcMonthTitle(lcPrint.changed), lcPrint.title, lcPrint.hv);
       window.print();
       lcPrint = null; renderLithoCosts();
+    };
+    document.getElementById('lcPrXlsx').onclick = function () {
+      lcPrint.title = document.getElementById('lcPrTitle').value; lcPrint.hv = document.getElementById('lcPrHv').value;
+      try { localStorage.setItem('cscLcPrint', JSON.stringify({ title: lcPrint.title, hv: lcPrint.hv })); } catch (e) {}
+      if (lcPrint.changed == null) { toast(L('One moment — checking when the prices changed', 'Un momento — revisando la fecha')); return; }
+      var heading = lcMonthTitle(lcPrint.changed);
+      try {
+        var bytes = lcXlsxBytes(lcRows(), lcData.flatGroup, heading, lcPrint.title, lcPrint.hv);
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+        a.download = heading + '.xlsx';
+        document.body.appendChild(a); a.click();
+        setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+        toast(L('Excel file downloaded', 'Archivo de Excel descargado'));
+      } catch (e) { toast(L('Could not make the file: ', 'No se pudo hacer el archivo: ') + e.message); }
     };
   }
   var LC_SETUP_NAMES = {
@@ -5991,6 +6007,194 @@
     return css + sections.map(function (sec, i) {
       return '<div class="lcsec' + (i === 0 ? ' gap' : '') + '"><table class="lcs">' + cols + '<tbody>' + sec.join('') + '</tbody></table></div>';
     }).join('');
+  }
+  // ---- The price sheet as an Excel file: the Litho Costs tab's layout, colors and formulas ----
+  // Top: price (C, yellow), increase D = C × the cost increase in F7 (0% to start, like the tab),
+  // E = C + D. Set-up charge for coating in B. Each size: Application (C, orange), Line
+  // D = set-up charge ÷ BB per hour × passes (blue), Total F = C + D (green). Page breaks keep each
+  // table on one page. Built here as a plain .xlsx (no library needed).
+  function lcXlsxBytes(rows, flatGroup, heading, title, hv) {
+    var cells = {}, styles = [], styleIx = {}, merges = ['A1:F1'], sections = [];
+    var S = {   // [font, fill, border, numFmt, align, wrap]  fonts: 0 Arial 10, 1 bold, 2 bold 12, 3 bold 14, 4 bold 8, 5 red
+      txt: [0, 0, 0, 0, '', 0], b: [1, 0, 0, 0, '', 0], b12: [2, 0, 0, 0, '', 0], h14: [3, 0, 0, 0, 'center', 0], sm: [4, 0, 0, 0, '', 0],
+      bc: [1, 0, 0, 0, 'center', 0], y: [1, 2, 0, 164, 'right', 0], money: [0, 0, 0, 164, 'right', 0], moneyB: [1, 0, 0, 164, 'right', 0],
+      red: [5, 0, 0, 0, 'center', 0], redPct: [5, 0, 0, 165, 'center', 0],
+      gh: [1, 6, 0, 0, 'center', 1], ghE: [0, 6, 0, 0, '', 0], ul12: [2, 0, 1, 0, '', 0], ulE: [0, 0, 1, 0, '', 0],
+      o: [1, 3, 0, 164, 'right', 0], bl: [1, 4, 0, 164, 'right', 0], blE: [0, 4, 0, 0, '', 0], g: [1, 5, 0, 166, 'right', 0]
+    };
+    var sid = function (k) {
+      if (styleIx[k] == null) { styleIx[k] = styles.length + 1; styles.push(S[k]); }
+      return styleIx[k];
+    };
+    var put = function (ref, v, st, f) { cells[ref] = { v: v, s: st ? sid(st) : 0, f: f || '' }; };
+    var r = 0, next = function () { return ++r; };
+    var single = [], two = [], setup = [], other = [];
+    rows.filter(function (x) { return x.group === flatGroup; }).forEach(function (x) {
+      var n = String(x.item || '').toUpperCase().trim();
+      if (/^LITHO PRINT SINGLE COLOR - /.test(n)) single.push(x);
+      else if (/^LITHO PRINT TWO COLOR - /.test(n)) two.push(x);
+      else if (LC_SETUP_NAMES[n] || /\(PER [A-Z]+\)$/.test(n) || /^SET ?UP /.test(n)) setup.push(x);
+      else other.push(x);
+    });
+    put('A' + next(), heading, 'h14');
+    put('A' + next(), title, 'b12');
+    next();
+    var first = r + 1, pct = 'F' + (first + 3);
+    put('F' + (first + 1), 'cost increase ', 'red'); put('F' + (first + 2), 'of', 'red'); put(pct, 0, 'redPct');
+    var pctRef = '$F$' + (first + 3);
+    var priceRow = function (aText, aSt, bText, bSt, price, times) {
+      var n = next();
+      if (aText) put('A' + n, aText, aSt || 'b');
+      if (bText) put('B' + n, bText, bSt || 'b');
+      put('C' + n, price, 'y');
+      put('D' + n, 0, 'money', 'SUM(C' + n + '*' + pctRef + ')');
+      put('E' + n, price, 'money', 'SUM(C' + n + '+D' + n + ')' + (times ? '*1' : ''));
+    };
+    other.forEach(function (x) { priceRow(x.item, 'b', '', '', x.totalCost); });
+    while (r < first + 3) next();   // the cost increase cells sit beside the first prices
+    var list = function (head, xs) {
+      if (!xs.length) return;
+      next();
+      put('A' + next(), head, 'b');
+      xs.forEach(function (x) { priceRow('', '', String(x.item).replace(/^.* - /, '').toUpperCase(), 'bc', x.totalCost, true); });
+    };
+    list('LITHO PRINTS SINGLE COLOR ', single);
+    list('LITHO PRINTS TWO COLOR ', two);
+    var setupRef = '', setupVal = 0;
+    setup.forEach(function (x) {
+      var n0 = String(x.item || '').toUpperCase().trim(), known = LC_SETUP_NAMES[n0], mm = /^(.*?)\s*\((PER [A-Z]+)\)$/.exec(n0);
+      var a = known ? known[0] : (mm ? mm[1] : n0), b = known ? known[1] : (mm ? mm[2] : '');
+      if (b === 'setup') {
+        var n = next();
+        put('A' + n, a, 'b'); put('B' + n, x.totalCost, 'moneyB'); put('C' + n, 'Per Hour', 'txt');
+        put('E' + n, x.totalCost, 'money', 'SUM(B' + n + '+D' + n + ')*1');
+        if (!setupRef) { setupRef = '$B$' + n; setupVal = x.totalCost; }
+      } else priceRow(a, a.length > 34 ? 'sm' : 'b', b, 'b', x.totalCost, true);
+    });
+    sections.push([1, r]);
+    next(); next();
+    var hvRow = next();
+    put('A' + hvRow, hv, 'b12'); put('C' + hvRow, 'APPLICATION COST', 'gh'); put('D' + hvRow, 'LINE COST', 'gh'); put('E' + hvRow, '', 'ghE'); put('F' + hvRow, 'TOTAL COST', 'gh');
+    var blocks = [], by = {};
+    rows.forEach(function (x) {
+      if (x.group === flatGroup) return;
+      var k = x.group + '|' + x.sub;
+      if (!by[k]) { by[k] = { group: x.group, sub: x.sub, bbph: Number(x.bbph) || 0, rows: [] }; blocks.push(by[k]); }
+      by[k].rows.push(x);
+    });
+    blocks.forEach(function (bk, i) {
+      next();
+      var start = i === 0 ? hvRow : r + 1, h = next();   // the row the table starts on: its heading (the first one with the high volume heading)
+      put('A' + h, bk.group + (bk.bbph ? '    ' + bk.bbph + ' BB PER HOUR' : '') + (bk.sub ? '    ' + bk.sub : ''), 'ul12');
+      ['B', 'C', 'D', 'E', 'F'].forEach(function (c) { put(c + h, '', 'ulE'); });
+      var ones = bk.rows.map(function (x) { return x.lineCost; }).filter(function (v) { return v > 0; });
+      var one = ones.length ? Math.min.apply(null, ones) : 0;
+      bk.rows.forEach(function (x) {
+        var n = next(), name = String(x.item || ''), code = String(x.chemCode || '');
+        if (/\(DO NOT USE\)/i.test(name)) { name = name.replace(/\s*\(DO NOT USE\)\s*/i, ' '); code = code || 'DO NOT USE'; }
+        put('A' + n, name, 'b'); if (code) put('B' + n, code, 'txt');
+        put('C' + n, x.appCost, 'o');
+        var passes = one > 0 && Math.round(x.lineCost / one) >= 2 ? 2 : 1;
+        var calc = setupRef && bk.bbph > 0 ? setupVal / bk.bbph * passes : null;
+        if (calc != null && Math.round(calc * 100) / 100 === Math.round(x.lineCost * 100) / 100) put('D' + n, calc, 'bl', setupRef + '/' + bk.bbph + (passes === 2 ? '*2' : ''));
+        else put('D' + n, x.lineCost, 'bl');   // a Line cost set by hand stays as it is
+        put('E' + n, '', 'blE');
+        put('F' + n, x.appCost + (cells['D' + n].v || 0), 'g', 'SUM(C' + n + ':D' + n + ')');
+      });
+      sections.push([start, r]);
+    });
+    // Page breaks: a table that won't fit on the rest of the page starts a new one.
+    var PAGE = 52, breaks = [], pageStart = 1;
+    sections.forEach(function (sec) {
+      if (sec[1] - pageStart + 1 > PAGE && sec[0] > pageStart) { breaks.push(sec[0] - 1); pageStart = sec[0]; }
+    });
+    var X = function (t) { return String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); };
+    var byRow = {};
+    Object.keys(cells).forEach(function (ref) { var m = /^([A-Z])(\d+)$/.exec(ref); (byRow[m[2]] = byRow[m[2]] || []).push({ c: m[1], ref: ref, cell: cells[ref] }); });
+    var sheetData = Object.keys(byRow).map(Number).sort(function (a, b) { return a - b; }).map(function (n) {
+      var cs = byRow[n].sort(function (a, b) { return a.c < b.c ? -1 : 1; }).map(function (o) {
+        var c = o.cell, st = c.s ? ' s="' + c.s + '"' : '';
+        if (c.f) return '<c r="' + o.ref + '"' + st + '><f>' + X(c.f) + '</f><v>' + (Number(c.v) || 0) + '</v></c>';
+        if (typeof c.v === 'number') return '<c r="' + o.ref + '"' + st + '><v>' + c.v + '</v></c>';
+        if (c.v === '' || c.v == null) return '<c r="' + o.ref + '"' + st + '/>';
+        return '<c r="' + o.ref + '"' + st + ' t="inlineStr"><is><t xml:space="preserve">' + X(c.v) + '</t></is></c>';
+      }).join('');
+      return '<row r="' + n + '"' + (n === 1 ? ' ht="18" customHeight="1"' : '') + '>' + cs + '</row>';
+    }).join('');
+    var NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main', RNS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    var widths = [31.5, 16.2, 12.63, 12.63, 12.63, 12.63];
+    var sheet = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="' + NS + '" xmlns:r="' + RNS + '">' +
+      '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><dimension ref="A1:F' + r + '"/><sheetFormatPr defaultRowHeight="12.75"/>' +
+      '<cols>' + widths.map(function (w, i) { return '<col min="' + (i + 1) + '" max="' + (i + 1) + '" width="' + w + '" customWidth="1"/>'; }).join('') + '</cols>' +
+      '<sheetData>' + sheetData + '</sheetData>' +
+      '<mergeCells count="' + merges.length + '">' + merges.map(function (m) { return '<mergeCell ref="' + m + '"/>'; }).join('') + '</mergeCells>' +
+      '<pageMargins left="0.5" right="0.5" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>' +
+      '<pageSetup paperSize="1" orientation="portrait" fitToWidth="1" fitToHeight="0"/>' +
+      (breaks.length ? '<rowBreaks count="' + breaks.length + '" manualBreakCount="' + breaks.length + '">' + breaks.map(function (b) { return '<brk id="' + b + '" max="16383" man="1"/>'; }).join('') + '</rowBreaks>' : '') +
+      '</worksheet>';
+    var font = function (b, sz, color) { return '<font>' + (b ? '<b/>' : '') + '<sz val="' + sz + '"/>' + (color ? '<color rgb="' + color + '"/>' : '') + '<name val="Arial"/><family val="2"/></font>'; };
+    var fill = function (rgb) { return '<fill><patternFill patternType="solid"><fgColor rgb="FF' + rgb + '"/><bgColor indexed="64"/></patternFill></fill>'; };
+    var stylesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="' + NS + '">' +
+      '<numFmts count="3"><numFmt numFmtId="164" formatCode="&quot;$&quot;#,##0.00"/><numFmt numFmtId="165" formatCode="0.00%"/>' +
+        '<numFmt numFmtId="166" formatCode="&quot;$&quot;#,##0.00_);\\(&quot;$&quot;#,##0.00\\)"/></numFmts>' +
+      '<fonts count="6">' + font(0, 10, 'FF000000') + font(1, 10, 'FF000000') + font(1, 12, 'FF000000') + font(1, 14, 'FF000000') + font(1, 8, 'FF000000') + font(0, 10, 'FFFF0000') + '</fonts>' +
+      '<fills count="7"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>' + fill('FFFF99') + fill('FFCC00') + fill('00CCFF') + fill('00FF00') + fill('99CC00') + '</fills>' +
+      '<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left/><right/><top/><bottom style="thin"><color auto="1"/></bottom><diagonal/></border></borders>' +
+      '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+      '<cellXfs count="' + (styles.length + 1) + '"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' + styles.map(function (x) {
+        return '<xf numFmtId="' + x[3] + '" fontId="' + x[0] + '" fillId="' + x[1] + '" borderId="' + x[2] + '" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyNumberFormat="1" applyAlignment="1">' +
+          '<alignment' + (x[4] ? ' horizontal="' + x[4] + '"' : '') + (x[5] ? ' wrapText="1"' : '') + '/></xf>';
+      }).join('') + '</cellXfs>' +
+      '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
+    var files = [
+      ['[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>' +
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>'],
+      ['_rels/.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="' + RNS + '/officeDocument" Target="xl/workbook.xml"/></Relationships>'],
+      ['xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="' + NS + '" xmlns:r="' + RNS + '"><sheets><sheet name="Litho Costs" sheetId="1" r:id="rId1"/></sheets><calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>'],
+      ['xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="' + RNS + '/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="' + RNS + '/styles" Target="styles.xml"/></Relationships>'],
+      ['xl/styles.xml', stylesXml],
+      ['xl/worksheets/sheet1.xml', sheet]
+    ];
+    return lcZip(files.map(function (f) { return { name: f[0], data: lcUtf8(f[1]) }; }));
+  }
+  function lcUtf8(str) {
+    if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(str);
+    var b = unescape(encodeURIComponent(str)), out = new Uint8Array(b.length);
+    for (var i = 0; i < b.length; i++) out[i] = b.charCodeAt(i);
+    return out;
+  }
+  var LC_CRC = null;
+  function lcCrc32(d) {
+    if (!LC_CRC) { LC_CRC = []; for (var n = 0; n < 256; n++) { var c = n; for (var k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; LC_CRC[n] = c >>> 0; } }
+    var crc = 0xFFFFFFFF;
+    for (var i = 0; i < d.length; i++) crc = LC_CRC[(crc ^ d[i]) & 0xFF] ^ (crc >>> 8);
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+  }
+  // A zip with the files stored as they are (no compression): all a .xlsx needs.
+  function lcZip(files) {
+    var parts = [], central = [], offset = 0;
+    var u16 = function (a, v) { a.push(v & 0xFF, (v >>> 8) & 0xFF); }, u32 = function (a, v) { a.push(v & 0xFF, (v >>> 8) & 0xFF, (v >>> 16) & 0xFF, (v >>> 24) & 0xFF); };
+    files.forEach(function (f) {
+      var name = lcUtf8(f.name), crc = lcCrc32(f.data), h = [];
+      u32(h, 0x04034b50); u16(h, 20); u16(h, 0x0800); u16(h, 0); u16(h, 0); u16(h, 0x21);
+      u32(h, crc); u32(h, f.data.length); u32(h, f.data.length); u16(h, name.length); u16(h, 0);
+      var c = [];
+      u32(c, 0x02014b50); u16(c, 20); u16(c, 20); u16(c, 0x0800); u16(c, 0); u16(c, 0); u16(c, 0x21);
+      u32(c, crc); u32(c, f.data.length); u32(c, f.data.length); u16(c, name.length); u16(c, 0); u16(c, 0); u16(c, 0); u16(c, 0); u32(c, 0); u32(c, offset);
+      parts.push(new Uint8Array(h), name, f.data);
+      central.push(new Uint8Array(c), name);
+      offset += h.length + name.length + f.data.length;
+    });
+    var csize = central.reduce(function (n, p) { return n + p.length; }, 0), e = [];
+    u32(e, 0x06054b50); u16(e, 0); u16(e, 0); u16(e, files.length); u16(e, files.length); u32(e, csize); u32(e, offset); u16(e, 0);
+    var all = parts.concat(central, [new Uint8Array(e)]), total = all.reduce(function (n, p) { return n + p.length; }, 0), out = new Uint8Array(total), at = 0;
+    all.forEach(function (p) { out.set(p, at); at += p.length; });
+    return out;
   }
   // ---- New size table: a size with its BB per hour and coatings, the Line costs worked out ----
   // BB per hour = sheets per hour × sheet width × sheet length ÷ 31,360 (one base box), or typed.
