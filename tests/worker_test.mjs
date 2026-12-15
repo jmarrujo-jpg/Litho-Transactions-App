@@ -2406,5 +2406,51 @@ const tkOf = (r, id) => (r && r.result && r.result.pass ? r.result.pass.tickets.
     ['LITHO PRINT TWO COLOR - TWO', 20.5, 20.5, true], ['LITHO PRINT TWO COLOR - THREE', 9.5, 30, true], ['LITHO PRINT TWO COLOR - FOUR', 16.32, 46.32, true]]), costs);
 }
 
+
+// S1. A new size table: Line cost = set-up charge ÷ BB per hour × passes, Total = App + Line.
+{ const f = makeFake({ [SID]: {
+    'Litho Rate Table': [RATE_H,
+      ['603X408', '10-OUT', 131.184, 'FULL ENAMEL BPANI', '31S46AM', 11.8, 6.44, 18.24],
+      ['Specialty / Low Volume / Setup', '', '', 'WAX ONLY', '', 0, 0, 7.68],
+      ['Specialty / Low Volume / Setup', '', '', 'SET UP CHARGE FOR COATING (per hour)', '', 0, 0, 422.26]],
+  } });
+  globalThis.fetch = f.fetchImpl;
+  const spec = { group: ' 300x407 ', sub: '12', bbph: '131.184', rows: [
+    { item: 'Full Enamel BPANI', chemCode: '31S46AM / 9372535', appCost: 11.8, passes: 2 },
+    { item: 'OUTSIDE SIZE COAT', chemCode: '51S28AA', appCost: '2.49', passes: 1 }] };
+  const a = await call('addSizeTable', [spec, 'Jo', 'op-s1']);
+  const r = f.rows(SID, 'Litho Rate Table').filter((x) => x['Group'] === '300X407');
+  ok('size table: added with #OUT tidied (12 -> 12-OUT) and BB per hour on every row', a.ok && a.result.added === 2 && r.length === 2 && r.every((x) => x['Sub-Variant'] === '12-OUT' && x['BB Per Hour'] === 131.184), [a, r]);
+  ok('size table: Line = 422.26 ÷ 131.184 × passes (6.44 for two, 3.22 for one), Total = App + Line',
+    r[0]['Item'] === 'FULL ENAMEL BPANI' && r[0]['Line Cost'] === 6.44 && r[0]['Total Cost'] === 18.24 && r[0]['Chem Code'] === '31S46AM / 9372535'
+    && r[1]['Line Cost'] === 3.22 && r[1]['Application Cost'] === 2.49 && r[1]['Total Cost'] === 5.71, r);
+  ok('size table: each coating logged as Added', f.rows(SID, 'Litho Rate Changes').filter((x) => x['What'] === 'Added' && x['Group'] === '300X407').length === 2);
+  const again = await call('addSizeTable', [spec, 'Jo', 'op-s1']);
+  ok('size table: a retry adds nothing', again.ok && again.result.duplicate && f.rows(SID, 'Litho Rate Table').filter((x) => x['Group'] === '300X407').length === 2, again);
+  const dup = await call('addSizeTable', [spec, 'Jo', 'op-s2']);
+  ok('size table: the same size and #OUT twice is refused', !dup.ok && /already in the Litho Rate Table/.test(dup.error), dup);
+  const other = await call('addSizeTable', [Object.assign({}, spec, { sub: '15-OUT' }), 'Jo', 'op-s3']);
+  ok('size table: the same size with another #OUT is fine', other.ok && other.result.rows[0].lineCost === 6.44, other);
+  const bad = [
+    [{ group: '', bbph: 100, rows: spec.rows }, /Enter the size/],
+    [{ group: 'X', sub: 'abc', bbph: 100, rows: spec.rows }, /look like 12-OUT/],
+    [{ group: 'X', bbph: 0, rows: spec.rows }, /BB per hour/],
+    [{ group: 'X', bbph: 'abc', rows: spec.rows }, /BB per hour/],
+    [{ group: 'X', bbph: 100, rows: [] }, /at least one coating/],
+    [{ group: 'X', bbph: 100, rows: [{ item: 'A', appCost: 1 }, { item: 'a', appCost: 1 }] }, /twice/],
+    [{ group: 'X', bbph: 100, rows: [{ item: 'A', appCost: -1 }] }, /dollar amount/],
+    [{ group: 'Specialty / Low Volume / Setup', bbph: 100, rows: spec.rows }, /specialty/],
+  ];
+  let allRefused = true;
+  for (const [i, [sp, re]] of bad.entries()) { const x = await call('addSizeTable', [sp, 'Jo', 'op-sb' + i]); if (x.ok || !re.test(x.error)) { allRefused = false; console.log(sp, x); } }
+  ok('size table: missing or wrong entries are refused with a clear message', allRefused && !f.rows(SID, 'Litho Rate Table').some((x) => x['Group'] === 'X'));
+  const tree = await call('getRateTree', []);
+  ok('size table: the new size can be picked for a pass', tree.result.groups.includes('300X407') && tree.result.tree['300X407'].subs.join() === '12-OUT,15-OUT');
+  const f2 = makeFake({ [SID]: { 'Litho Rate Table': [RATE_H, ['603X408', '10-OUT', 131.184, 'SIZE', '', 1, 1, 2]] } });
+  globalThis.fetch = f2.fetchImpl;
+  const noSetup = await call('addSizeTable', [spec, 'Jo', 'op-s4']);
+  ok('size table: refused when there is no set-up charge to work from', !noSetup.ok && /SET UP CHARGE FOR COATING/.test(noSetup.error), noSetup);
+}
+
 console.log((fail ? '✗' : '✓') + ' worker_test: ' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

@@ -323,6 +323,8 @@ async function handle(fn, args, env) {
       return saveRates(sheets, args[0], args[1], args[2]);
     case 'addRate': // ({group, sub, item, chemCode, appCost, lineCost, totalCost?, passes?, allSizes?}, operator, opId) a new coating
       return addRate(sheets, args[0], args[1], args[2]);
+    case 'addSizeTable': // ({group, sub, bbph, rows[{item, chemCode, appCost, passes}]}, operator, opId) a new size with its coatings
+      return addSizeTable(sheets, args[0], args[1], args[2]);
     case 'getAllTickets': return getAllTickets(sheets);
     case 'getUsedTickets': return getUsedTickets(sheets);
     case 'getOperatorNames': return [];
@@ -1314,6 +1316,55 @@ async function ensureColumn(sheets, tab, headers, name) {
   const h2 = headers.concat([name]);
   if (sheets._hdr) sheets._hdr[tab] = h2;
   return { headers: h2, map: mapOf(h2) };
+}
+
+// A new size table: a size (and #OUT) with its BB per hour and coatings. Each coating's Line cost
+// is worked out like the Litho Costs tab: set-up charge for coating ÷ BB per hour, × its passes
+// (1 or 2); Total = Application + Line. Retry-safe: a retry adds nothing (the Op ID is logged).
+const SIZE_TABLE_MAX = 60;
+function setupChargeOf(rows) {
+  const su = rows.filter((r) => r.group === ADDON_SOURCE_GROUP && /SET ?UP CHARGE FOR COATING/i.test(r.item))[0];
+  return su && su.totalCost > 0 ? su.totalCost : 0;
+}
+function sizeLineCost(setup, bbph, passes) { return money(setup / bbph * passes); }
+async function addSizeTable(sheets, spec, operator, opId) {
+  spec = spec || {};
+  operator = String(operator || '').trim();
+  const group = String(spec.group || '').replace(/\s+/g, ' ').trim().toUpperCase();
+  let sub = String(spec.sub == null ? '' : spec.sub).replace(/\s+/g, '').toUpperCase();
+  if (/^\d+$/.test(sub)) sub += '-OUT';
+  if (!group) throw new Error('Enter the size.');
+  if (group.toLowerCase() === ADDON_SOURCE_GROUP.toLowerCase()) throw new Error('That name is for the specialty prices — pick another size name.');
+  if (sub && !/^\d+-OUT$/.test(sub)) throw new Error('The #OUT should look like 12-OUT.');
+  const bbph = Number(String(spec.bbph == null ? '' : spec.bbph).replace(/[,\s]/g, ''));
+  if (!(isFinite(bbph) && bbph > 0 && bbph < 100000)) throw new Error('Enter the BB per hour (a number like 131.184).');
+  const list = Array.isArray(spec.rows) ? spec.rows : [];
+  if (!list.length) throw new Error('Pick at least one coating for the new size.');
+  if (list.length > SIZE_TABLE_MAX) throw new Error('At most ' + SIZE_TABLE_MAX + ' coatings at once.');
+  if (await rateOpDone(sheets, opId)) return { ok: true, duplicate: true };
+  const t = await readTab(sheets, RATE);
+  const rows = t.rows.map(rateOut).filter((r) => r.group && r.item);
+  if (rows.some((r) => r.group.toUpperCase() === group && String(r.sub || '').toUpperCase() === sub)) throw new Error(group + (sub ? ' ' + sub : '') + ' is already in the Litho Rate Table.');
+  const setup = setupChargeOf(rows);
+  if (!setup) throw new Error('The Litho Rate Table has no SET UP CHARGE FOR COATING price, so the Line costs can\'t be worked out.');
+  const seen = {}, add = [];
+  list.forEach((c) => {
+    const item = String((c && c.item) || '').replace(/\s+/g, ' ').trim().toUpperCase();
+    if (!item) throw new Error('Every coating needs a name.');
+    if (seen[item]) throw new Error(item + ' is in the list twice.');
+    seen[item] = 1;
+    const passes = Number(c.passes) === 2 ? 2 : 1;
+    const app = costIn(c.appCost, item + ': the Application cost');
+    const line = sizeLineCost(setup, bbph, passes);
+    add.push({ 'Group': group, 'Sub-Variant': sub, 'BB Per Hour': bbph, 'Item': item, 'Chem Code': String(c.chemCode == null ? '' : c.chemCode).trim(),
+      'Application Cost': app, 'Line Cost': line, 'Total Cost': money(app + line) });
+  });
+  const landed = async () => (await readTab(sheets, RATE)).rows.some((r) => String(r['Group'] || '').trim().toUpperCase() === group
+    && String(r['Sub-Variant'] || '').trim().toUpperCase() === sub);
+  await sheets.appendMany(RATE, add.map((o) => t.headers.map((h) => (o.hasOwnProperty(h) ? o[h] : ''))), landed);
+  await logRateChanges(sheets, add.map((o) => ({ group, sub, item: o['Item'], what: 'Added', old: '', now: o['Total Cost'] })), operator, opId);
+  return { ok: true, added: add.length, group, sub, bbph, setup,
+    rows: add.map((o) => ({ item: o['Item'], chemCode: o['Chem Code'], appCost: o['Application Cost'], lineCost: o['Line Cost'], totalCost: o['Total Cost'] })) };
 }
 
 async function findRate(sheets, group, sub, item) {

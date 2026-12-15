@@ -2397,6 +2397,48 @@ const base = {
   await page.close();
 }
 
+// ---- 51c. Litho Costs: New size table — BB per hour worked out, Line costs from the set-up charge
+{ const flat = (row, item, totalCost) => ({ row, group: 'Specialty / Low Volume / Setup', sub: '', bbph: '', item, chemCode: '', appCost: 0, lineCost: 0, totalCost });
+  const rows = [
+    { row: 2, group: '603X408', sub: '10-OUT', bbph: 131.184, item: 'FULL ENAMEL BPANI', chemCode: '31S46AM', appCost: 11.8, lineCost: 6.44, totalCost: 18.24 },
+    { row: 3, group: '603X408', sub: '10-OUT', bbph: 131.184, item: 'OUTSIDE SIZE COAT', chemCode: '51S28AA', appCost: 2.49, lineCost: 3.22, totalCost: 5.71 },
+    { row: 4, group: '603X408', sub: '10-OUT', bbph: 131.184, item: 'INSIDE OLEO (DO NOT USE)', chemCode: '', appCost: 5.6, lineCost: 3.22, totalCost: 8.82 },
+    flat(5, 'SET UP CHARGE FOR COATING (per hour)', 422.26)];
+  const { page, calls } = await boot(Object.assign({}, base, {
+    getRateTable: () => R({ rows, flatGroup: 'Specialty / Low Volume / Setup' }),
+    addSizeTable: (a) => R({ ok: true, added: a[0].rows.length }),
+  }));
+  await page.click('#tileLitho'); await page.click('#tileLithoCosts'); await page.waitForSelector('#lcNsOpen');
+  await page.click('#lcNsOpen'); await page.waitForSelector('#lcNsSave');
+  await page.click('#lcNsSave'); await page.waitForTimeout(60);
+  ok('new size: needs the size first', /Enter the size/.test(await page.textContent('#toast')) && !calls.some((c) => c.fn === 'addSizeTable'));
+  await page.fill('#lcNsGroup', '603x408'); await page.fill('#lcNsSub', '10');
+  await page.fill('#lcNsSph', '3000'); await page.fill('#lcNsW', '35.875'); await page.fill('#lcNsL', '38.225');
+  ok('new size: BB per hour worked out with the sum shown', /= 131\.185 BB per hour/.test(await page.textContent('#lcNsBbCalc')) && /3000 × 35\.875" × 38\.225" ÷ 31,360/.test(await page.textContent('#lcNsBbCalc')));
+  await page.fill('#lcNsBb', '131.184');
+  ok('new size: a typed BB per hour wins', /= 131\.184 BB per hour \(typed in\)/.test(await page.textContent('#lcNsBbCalc')));
+  await page.selectOption('#lcNsFrom', '603X408|10-OUT'); await page.waitForTimeout(60);
+  const pv = await page.textContent('#lcNsPreview');
+  ok('new size: Line cost per pass = set-up ÷ BB per hour, two-pass × 2', /\$422\.26 set-up charge ÷ 131\.184 BB = \$3\.22/.test(pv) && /× 2 = \$6\.44/.test(pv), pv);
+  ok('new size: the coatings copied with their passes and totals; DO NOT USE left unticked',
+    /FULL ENAMEL BPANI[\s\S]*\$11\.80\s*2\s*\$6\.44\s*\$18\.24/.test(pv) && /OUTSIDE SIZE COAT[\s\S]*\$2\.49\s*1\s*\$3\.22\s*\$5\.71/.test(pv)
+    && (await page.isChecked('[data-lcnson="0"]')) && !(await page.isChecked('[data-lcnson="2"]')), pv);
+  await page.click('#lcNsSave'); await page.waitForTimeout(60);
+  ok('new size: a size and #OUT already there is refused', /already in the table/.test(await page.textContent('#toast')) && !calls.some((c) => c.fn === 'addSizeTable'));
+  await page.fill('#lcNsGroup', '300x407'); await page.fill('#lcNsSub', '12-OUT');
+  await page.uncheck('[data-lcnson="1"]'); await page.waitForTimeout(40);
+  ok('new size: unticking a coating counts it out', /1 of 3 coatings picked/.test(await page.textContent('#lcNsPreview')));
+  await page.click('#lcNsSave'); await page.waitForSelector('#modalOk');
+  ok('new size: the confirm says what will be added', /Add 300X407 — 12-OUT\?/.test(await page.textContent('#modalRoot')) && /1 coatings at 131\.184 BB per hour\. Line cost \$3\.22 a pass/.test(await page.textContent('#modalRoot')));
+  await page.click('#modalOk'); await page.waitForTimeout(200);
+  const sv = calls.filter((c) => c.fn === 'addSizeTable');
+  ok('new size: saved with the size, BB per hour and the picked coatings', sv.length === 1 && JSON.stringify(sv[0].args[0]) === JSON.stringify({ group: '300X407', sub: '12-OUT', bbph: 131.184,
+    rows: [{ item: 'FULL ENAMEL BPANI', chemCode: '31S46AM', appCost: 11.8, passes: 2 }] }), sv.map((c) => c.args));
+  ok('new size: the table and the pass sizes are loaded again', !(await page.$('#lcNsSave')) && calls.filter((c) => c.fn === 'getRateTable').length >= 2 && calls.filter((c) => c.fn === 'getRateTree').length >= 2);
+  ok('new size: no page errors', !calls.some((c) => c.fn === '__pageerror'), calls.filter((c) => c.fn === '__pageerror'));
+  await page.close();
+}
+
 // ---- Double Seamer: Metal Lines -> Body Maker / Double Seamer; scan code + date per pallet
 { let saved = [], nid = 0;
   const { page, calls } = await boot(Object.assign({}, base, {

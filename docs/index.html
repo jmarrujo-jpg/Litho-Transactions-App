@@ -238,7 +238,7 @@
     <div class="dept" id="deptLabel"></div>
     <div class="header-right">
       <button id="backBtn" style="display:none">&larr; Back</button>
-      <span class="version" id="appVersion">v1.123.0</span>
+      <span class="version" id="appVersion">v1.124.0</span>
     </div>
   </header>
   <div class="tabbar" id="tabbar">
@@ -5568,13 +5568,14 @@
   var lcData = null, lcSize = 'all', lcSearch = '', lcEdit = 0, lcAdd = '', lcAddPasses = 1;
   var lcPct = null;   // the percentage tool: { pct, flat, app, line } while open
   var lcPrint = null; // the Print price sheet panel: { title, hv } while open
+  var lcNs = null;    // the New size table panel: { group, sub, sph, w, l, bb, from, rows[{item, chemCode, appCost, passes, on}] } while open
   var lcHist = null;  // Past prices: { log, since, date, open } — date set = the table shows the prices on that day
   function lcMoney(n) { return '$' + (Number(n) || 0).toFixed(2); }
   function openLithoCosts() {
     state.view = 'lithoCosts';
     nextViewToken();
     showTabbar(false); showBack(true); setDept('Litho Costs');
-    lcEdit = 0; lcAdd = ''; lcPct = null; lcHist = null; lcPrint = null;
+    lcEdit = 0; lcAdd = ''; lcPct = null; lcHist = null; lcPrint = null; lcNs = null;
     document.getElementById('view').innerHTML = '<div class="loading">Loading the costs&hellip;</div>';
     lcLoad();
   }
@@ -5615,6 +5616,7 @@
         '<div><button class="btn secondary" id="lcHistToday" style="margin:8px 0 0">' + esc(L('Back to today\'s prices', 'Volver a los precios de hoy')) + '</button></div></div>' : '') +
       (FULL_APP && !lcPast() ? (lcPct ? '<div id="lcPctBox"></div>' : '<button class="btn secondary" id="lcPctOpen" style="width:100%;margin-bottom:10px">📈&nbsp; ' + esc(L('Change prices by a percentage', 'Cambiar precios por porcentaje')) + '</button>') : '') +
       (lcPrint ? lcPrintPanelHtml() : '<button class="btn secondary" id="lcPrintOpen" style="width:100%;margin-bottom:10px">🖨&nbsp; ' + esc(L('Print price sheet', 'Imprimir hoja de precios')) + '</button>') +
+      (FULL_APP && !lcPast() ? (lcNs ? '<div id="lcNsBox"></div>' : '<button class="btn secondary" id="lcNsOpen" style="width:100%;margin-bottom:10px">➕&nbsp; ' + esc(L('New size table', 'Nueva tabla de tamaño')) + '</button>') : '') +
       '<div class="field"><label>' + esc(L('Find a coating', 'Buscar un recubrimiento')) + '</label><input id="lcSearch" autocomplete="off" placeholder="name or chem code" value="' + esc(lcSearch) + '"></div>' +
       '<div class="tabbar" id="lcSizes" style="flex-wrap:wrap">' + [['all', L('All sizes', 'Todos')]].concat(blocks.map(function (b) { return [b.key, b.flat ? L('Specialty', 'Especiales') : b.group + ' ' + b.sub]; })).map(function (c) {
         return '<button data-lcsize="' + esc(c[0]) + '"' + (lcSize === c[0] ? ' class="active"' : '') + ' style="white-space:normal;flex:0 1 auto;max-width:100%">' + esc(c[1]) + '</button>';
@@ -5629,6 +5631,9 @@
     if (po) po.onclick = function () { lcPct = { pct: '', flat: true, app: false, line: true }; lcEdit = 0; lcAdd = ''; renderLithoCosts(); };
     if (lcPct) renderLcPct();
     bindLcPrint();
+    var nso = document.getElementById('lcNsOpen');
+    if (nso) nso.onclick = function () { lcNs = { group: '', sub: '', sph: '', w: '', l: '', bb: '', from: '', rows: [] }; lcPrint = null; lcPct = null; lcEdit = 0; lcAdd = ''; renderLithoCosts(); };
+    if (lcNs) renderLcNs();
     Array.prototype.forEach.call(view.querySelectorAll('[data-lcsize]'), function (b) {
       b.onclick = function () { lcSize = b.getAttribute('data-lcsize'); lcEdit = 0; lcAdd = ''; renderLithoCosts(); };
     });
@@ -5959,6 +5964,118 @@
     return css + sections.map(function (sec, i) {
       return '<div class="lcsec' + (i === 0 ? ' gap' : '') + '"><table class="lcs">' + cols + '<tbody>' + sec.join('') + '</tbody></table></div>';
     }).join('');
+  }
+  // ---- New size table: a size with its BB per hour and coatings, the Line costs worked out ----
+  // BB per hour = sheets per hour × sheet width × sheet length ÷ 31,360 (one base box), or typed.
+  // Line cost = set-up charge for coating ÷ BB per hour, × 2 for a two-pass coating. The coatings
+  // (Application cost, chem code, passes) are copied from a size picked, then the table is checked
+  // on screen before it's saved.
+  var BASE_BOX = 31360;
+  function lcNsNum(v) { var t = String(v == null ? '' : v).replace(/[$,\s]/g, ''); return t === '' ? NaN : Number(t); }
+  function lcNsBb() {
+    var o = lcNs, typed = lcNsNum(o.bb);
+    if (typed > 0) return { bb: Math.round(typed * 1000) / 1000, how: L('typed in', 'escrito') };
+    var sph = lcNsNum(o.sph), w = lcNsNum(o.w), l = lcNsNum(o.l);
+    if (!(sph > 0 && w > 0 && l > 0)) return null;
+    var bb = Math.round(sph * w * l / BASE_BOX * 1000) / 1000;
+    return { bb: bb, how: sph + ' × ' + w + '" × ' + l + '" ÷ 31,360 = ' + bb + ' BB ' + L('per hour', 'por hora') };
+  }
+  function lcNsLine(setup, bb, passes) { return Math.round(setup / bb * passes * 100) / 100; }
+  function lcNsSetRows(key) {
+    var b = lcBlocks().filter(function (x) { return x.key === key && !x.flat; })[0];
+    lcNs.from = key;
+    if (!b) { lcNs.rows = []; return; }
+    var one = lcOneLine(b);
+    lcNs.rows = b.rows.map(function (r) {
+      return { item: r.item, chemCode: r.chemCode, appCost: r.appCost, passes: one > 0 && Math.round(r.lineCost / one) >= 2 ? 2 : 1, on: !/DO NOT USE/i.test(r.item) };
+    });
+  }
+  function renderLcNs() {
+    var box = document.getElementById('lcNsBox');
+    if (!box) return;
+    var o = lcNs, sizes = lcBlocks().filter(function (b) { return !b.flat; });
+    var inp = function (id, label, val, ph, dec) {
+      return '<div class="field" style="margin:0"><label>' + esc(label) + '</label><input id="' + id + '" autocomplete="off"' + (dec ? ' inputmode="decimal"' : '') + ' value="' + esc(val) + '" placeholder="' + esc(ph || '') + '"></div>';
+    };
+    var grid = '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px">';
+    box.innerHTML = '<div class="card" style="border:2px solid var(--accent)">' +
+      '<h3 style="margin-top:0">➕ ' + esc(L('New size table', 'Nueva tabla de tamaño')) + '</h3>' +
+      '<h3 style="font-size:16px;margin:8px 0 6px">1. ' + esc(L('Size', 'Tamaño')) + '</h3>' + grid +
+        inp('lcNsGroup', L('Size', 'Tamaño'), o.group, 'e.g. 300X407') + inp('lcNsSub', '#OUT', o.sub, L('e.g. 12-OUT (or leave empty)', 'p. ej. 12-OUT (o vacío)')) + '</div>' +
+      '<h3 style="font-size:16px;margin:16px 0 6px">2. ' + esc(L('BB per hour', 'BB por hora')) + '</h3>' +
+      '<div class="sub" style="margin-bottom:6px">' + esc(L('Work it out: sheets per hour × sheet width × sheet length ÷ 31,360 (one base box). Sheets per hour = sheets per shift ÷ hours, e.g. 24000 ÷ 8 = 3000.',
+        'Calcúlelo: hojas por hora × ancho × largo de la hoja ÷ 31,360 (una caja base). Hojas por hora = hojas por turno ÷ horas, p. ej. 24000 ÷ 8 = 3000.')) + '</div>' + grid +
+        inp('lcNsSph', L('Sheets per hour', 'Hojas por hora'), o.sph, '3000', true) + inp('lcNsW', L('Sheet width (inches)', 'Ancho de hoja (pulgadas)'), o.w, '35.875', true) +
+        inp('lcNsL', L('Sheet length (inches)', 'Largo de hoja (pulgadas)'), o.l, '38.225', true) + '</div>' +
+      '<div id="lcNsBbCalc" style="font-size:17px;margin:8px 0"></div>' +
+      '<div style="max-width:260px">' + inp('lcNsBb', L('…or type the BB per hour', '…o escriba el BB por hora'), o.bb, '131.184', true) + '</div>' +
+      '<h3 style="font-size:16px;margin:16px 0 6px">3. ' + esc(L('Coatings', 'Recubrimientos')) + '</h3>' +
+      selectField('lcNsFrom', L('Copy the coatings from', 'Copiar los recubrimientos de'), sizes.map(function (b) { return { value: b.key, text: lcTitle(b) }; }), o.from) +
+      '<div id="lcNsPreview"></div>' +
+      '<div class="row" style="gap:8px;margin-top:12px"><button class="btn secondary" id="lcNsCancel">' + esc(L('Cancel', 'Cancelar')) + '</button>' +
+      '<button class="btn success" id="lcNsSave" style="flex:1">' + esc(L('Save the new size', 'Guardar el tamaño nuevo')) + '</button></div></div>';
+    [['lcNsGroup', 'group'], ['lcNsSub', 'sub'], ['lcNsSph', 'sph'], ['lcNsW', 'w'], ['lcNsL', 'l'], ['lcNsBb', 'bb']].forEach(function (x) {
+      var el = document.getElementById(x[0]);
+      el.oninput = function () { o[x[1]] = el.value; lcNsUpdate(); };
+    });
+    document.getElementById('lcNsFrom').onchange = function () { lcNsSetRows(this.value); lcNsUpdate(); };
+    document.getElementById('lcNsCancel').onclick = function () { lcNs = null; renderLithoCosts(); };
+    document.getElementById('lcNsSave').onclick = lcNsSave;
+    lcNsUpdate();
+  }
+  function lcNsUpdate() {
+    var o = lcNs, calc = document.getElementById('lcNsBbCalc'), pv = document.getElementById('lcNsPreview');
+    if (!calc || !pv) return;
+    var b = lcNsBb(), su = lcSetupRow(), setup = su ? su.totalCost : 0;
+    calc.innerHTML = b ? '= <b>' + esc(b.bb) + ' BB ' + esc(L('per hour', 'por hora')) + '</b> <span class="sub">(' + esc(b.how) + ')</span>'
+      : '<span class="sub">' + esc(L('Fill in the three boxes, or type the BB per hour below.', 'Llene las tres casillas, o escriba el BB por hora abajo.')) + '</span>';
+    if (!o.rows.length) { pv.innerHTML = '<div class="sub">' + esc(L('Pick a size to copy the coatings from.', 'Escoja un tamaño para copiar los recubrimientos.')) + '</div>'; return; }
+    var how = !setup ? '<div class="sub" style="color:var(--warn);font-weight:700">' + esc(L('There is no SET UP CHARGE FOR COATING price in the specialty list, so the Line cost can\'t be worked out.', 'No hay precio SET UP CHARGE FOR COATING, así que no se puede calcular el costo de línea.')) + '</div>'
+      : !b ? '<div class="sub">' + esc(L('The Line costs show once the BB per hour is filled in.', 'Los costos de línea aparecen cuando se llena el BB por hora.')) + '</div>'
+      : '<div style="font-size:16px;margin:6px 0 8px">' + esc(L('Line cost per pass', 'Costo de línea por pasada')) + ': ' + lcMoney(setup) + ' ' + esc(L('set-up charge', 'cargo de preparación')) + ' ÷ ' + esc(b.bb) + ' BB = <b>' + lcMoney(lcNsLine(setup, b.bb, 1)) + '</b>' +
+          ' <span class="sub">(' + esc(L('two-pass coatings', 'recubrimientos de dos pasadas')) + ': ' + lcMoney(setup) + ' ÷ ' + esc(b.bb) + ' × 2 = ' + lcMoney(lcNsLine(setup, b.bb, 2)) + ')</span></div>';
+    var on = o.rows.filter(function (r) { return r.on; }).length;
+    pv.innerHTML = how + '<div class="sub" style="margin-bottom:4px">' + esc(L(on + ' of ' + o.rows.length + ' coatings picked. Untick any this size won\'t use; prices can be changed after saving like any other row.',
+        on + ' de ' + o.rows.length + ' recubrimientos. Quite los que no se usan; los precios se pueden cambiar después de guardar.')) + '</div>' +
+      '<div style="overflow-x:auto"><table style="width:100%;font-size:14px"><tr><th></th><th>' + esc(L('Coating / Chem Code', 'Recubrimiento / Código')) + '</th><th style="text-align:right">' + esc(L('Application', 'Aplicación')) +
+        '</th><th style="text-align:center">' + esc(L('Passes', 'Pasadas')) + '</th><th style="text-align:right">' + esc(L('Line', 'Línea')) + '</th><th style="text-align:right">Total</th></tr>' +
+      o.rows.map(function (r, i) {
+        var line = b && setup ? lcNsLine(setup, b.bb, r.passes) : null;
+        return '<tr style="' + (r.on ? '' : 'opacity:.45') + '"><td><input type="checkbox" data-lcnson="' + i + '"' + (r.on ? ' checked' : '') + ' style="width:20px;height:20px"></td>' +
+          '<td><b>' + esc(r.item) + '</b>' + (r.chemCode ? '<div class="sub">' + esc(r.chemCode) + '</div>' : '') + '</td>' +
+          '<td style="text-align:right">' + lcMoney(r.appCost) + '</td><td style="text-align:center">' + r.passes + '</td>' +
+          '<td style="text-align:right">' + (line == null ? '—' : lcMoney(line)) + '</td>' +
+          '<td style="text-align:right;font-weight:700">' + (line == null ? '—' : lcMoney(Math.round((r.appCost + line) * 100) / 100)) + '</td></tr>';
+      }).join('') + '</table></div>';
+    Array.prototype.forEach.call(pv.querySelectorAll('[data-lcnson]'), function (c) {
+      c.onchange = function () { o.rows[Number(c.getAttribute('data-lcnson'))].on = c.checked; lcNsUpdate(); };
+    });
+  }
+  function lcNsSave() {
+    var o = lcNs, b = lcNsBb(), su = lcSetupRow(), btn = document.getElementById('lcNsSave');
+    var group = String(o.group || '').replace(/\s+/g, ' ').trim().toUpperCase(), sub = String(o.sub || '').replace(/\s+/g, '').toUpperCase();
+    if (/^\d+$/.test(sub)) sub += '-OUT';
+    var rows = o.rows.filter(function (r) { return r.on; });
+    var stop = function (en, es, id) { toast(L(en, es)); var el = id && document.getElementById(id); if (el) el.focus(); };
+    if (!group) return stop('Enter the size', 'Escriba el tamaño', 'lcNsGroup');
+    if (sub && !/^\d+-OUT$/.test(sub)) return stop('The #OUT should look like 12-OUT', 'El #OUT debe ser como 12-OUT', 'lcNsSub');
+    if (lcData.rows.some(function (r) { return String(r.group).toUpperCase() === group && String(r.sub || '').toUpperCase() === sub; })) return stop(group + (sub ? ' ' + sub : '') + ' is already in the table', group + (sub ? ' ' + sub : '') + ' ya está en la tabla', 'lcNsGroup');
+    if (!b) return stop('Fill in the BB per hour', 'Llene el BB por hora', 'lcNsSph');
+    if (!su) return stop('There is no SET UP CHARGE FOR COATING price', 'No hay precio SET UP CHARGE FOR COATING');
+    if (!rows.length) return stop('Pick the coatings for the new size', 'Escoja los recubrimientos del tamaño nuevo', 'lcNsFrom');
+    var name = group + (sub ? ' — ' + sub : '');
+    showConfirm(L('Add ' + name + '?', '¿Agregar ' + name + '?'),
+      L(rows.length + ' coatings at ' + b.bb + ' BB per hour. Line cost ' + lcMoney(lcNsLine(su.totalCost, b.bb, 1)) + ' a pass. It can be picked for passes right away, and every price can be changed later.',
+        rows.length + ' recubrimientos a ' + b.bb + ' BB por hora. Costo de línea ' + lcMoney(lcNsLine(su.totalCost, b.bb, 1)) + ' por pasada. Se puede escoger para pases de inmediato.'),
+      function () {
+        btn.disabled = true; btn.textContent = L('Saving…', 'Guardando…');
+        runMutation('addSizeTable', [{ group: group, sub: sub, bbph: b.bb, rows: rows.map(function (r) { return { item: r.item, chemCode: r.chemCode, appCost: r.appCost, passes: r.passes }; }) }, lastOperator, newOpId()],
+          function (res) {
+            toast(L(name + ' added (' + ((res && res.added) || rows.length) + ' coatings)', name + ' agregado'));
+            lcNs = null; lcSize = 'all'; lcHist = null; loadRateData(); lcLoad();
+          },
+          function (err) { btn.disabled = false; btn.textContent = L('Save the new size', 'Guardar el tamaño nuevo'); showModal({ title: L('Not saved', 'No se guardó'), message: passErrText(err), confirmText: 'OK' }); });
+      }, L('Add size', 'Agregar tamaño'));
   }
   function lcSetupRow() { return lcData.rows.filter(function (r) { return r.group === lcData.flatGroup && /SET ?UP CHARGE FOR COATING/i.test(r.item); })[0] || null; }
   function lcHowHtml() {
