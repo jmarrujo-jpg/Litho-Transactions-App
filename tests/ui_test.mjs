@@ -2340,6 +2340,13 @@ const base = {
   await page.click('#modalOk'); await page.waitForTimeout(150);
   const rs = calls.filter((c) => c.fn === 'saveRates').slice(-1)[0];
   ok('puts back the exact old prices (coatings added since stay)', rs && rs.args[0].length === 1 && rs.args[0][0].row === 2 && rs.args[0][0].appCost === 5.1 && rs.args[0][0].lineCost === 6.44, rs && rs.args);
+  // Undo the last price change: one button, no digging through the history
+  await page.waitForSelector('#lcUndoLast'); const nSaves = calls.filter((c) => c.fn === 'saveRates').length;
+  await page.click('#lcUndoLast'); await page.waitForSelector('#modalOk');
+  ok('undo last change: asks first, naming the newest change', /Put 1 prices back/.test(await page.textContent('#modalRoot')) && /2026-10-01 09:30/.test(await page.textContent('#modalRoot')), await page.textContent('#modalRoot'));
+  await page.click('#modalOk'); await page.waitForTimeout(150);
+  const ul = calls.filter((c) => c.fn === 'saveRates');
+  ok('undo last change: puts back the prices from before it', ul.length === nSaves + 1 && ul[ul.length - 1].args[0].length === 1 && ul[ul.length - 1].args[0][0].appCost === 5.1, ul.slice(-1)[0] && ul.slice(-1)[0].args);
   await page.waitForSelector('#lcPctOpen'); await page.click('#lcPctOpen'); await page.fill('#lcPctIn', '-12'); await page.waitForTimeout(60);
   ok('a minus percentage explains how to undo a raise instead', /don.t use a minus percentage/.test(await page.textContent('#lcPctBox')));
   await page.click('#lcPctCancel');

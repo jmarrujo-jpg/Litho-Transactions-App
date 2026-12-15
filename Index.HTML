@@ -238,7 +238,7 @@
     <div class="dept" id="deptLabel"></div>
     <div class="header-right">
       <button id="backBtn" style="display:none">&larr; Back</button>
-      <span class="version" id="appVersion">v1.129.0</span>
+      <span class="version" id="appVersion">v1.130.0</span>
     </div>
   </header>
   <div class="tabbar" id="tabbar">
@@ -5611,6 +5611,7 @@
         (FULL_APP ? ' ' + esc(L('Tap a row to change it.', 'Toque una fila para cambiarla.')) : ' ' + esc(L('To change a price, use an office computer.', 'Para cambiar un precio, use una computadora de la oficina.'))) + '</div></div>' +
       lcHowHtml() +
       (lcHist && lcHist.open ? lcHistHtml() : '<button class="btn secondary" id="lcHistOpen" style="width:100%;margin-bottom:10px">🕘&nbsp; ' + esc(L('Price history', 'Historial de precios')) + '</button>') +
+      (FULL_APP && !lcPast() && !lcPct ? '<button class="btn secondary" id="lcUndoLast" style="width:100%;margin-bottom:10px">↩&nbsp; ' + esc(L('Undo the last price change', 'Deshacer el último cambio de precios')) + '</button>' : '') +
       (lcPast() ? '<div class="card" style="background:#fff7ed;border-left:4px solid var(--warn);color:var(--warn);font-weight:700;font-size:16px">' +
         esc(L('Showing the prices from ' + lcHist.date.slice(0, 16) + ' — not today\'s.', 'Mostrando los precios del ' + lcHist.date.slice(0, 16) + ' — no los de hoy.')) +
         '<div><button class="btn secondary" id="lcHistToday" style="margin:8px 0 0">' + esc(L('Back to today\'s prices', 'Volver a los precios de hoy')) + '</button></div></div>' : '') +
@@ -5627,6 +5628,18 @@
     var ho = document.getElementById('lcHistOpen');
     if (ho) ho.onclick = function () { lcPct = null; if (lcHist) { lcHist.open = true; renderLithoCosts(); } else lcHistLoad(renderLithoCosts); };
     bindLcHist();
+    var undo = document.getElementById('lcUndoLast');
+    if (undo) undo.onclick = function () {
+      undo.disabled = true;
+      google.script.run.withSuccessHandler(function (res) {
+        undo.disabled = false;
+        lcHist = Object.assign({ date: '', open: false }, lcHist || {}, res || { log: [], since: '' });
+        // The newest save (adding the hourly rate is not a price change).
+        var log = (lcHist.log || []).filter(function (c) { return !(c.what === 'Added' && lcIsHour(c)); });
+        if (!log.length) { toast(L('No price changes to undo', 'No hay cambios de precios para deshacer')); return; }
+        lcRestore(log[log.length - 1].at, undo);
+      }).withFailureHandler(function (err) { undo.disabled = false; toast(L('Could not load the price history: ', 'No se pudo cargar el historial: ') + err.message); }).getRateHistory();
+    };
     var po = document.getElementById('lcPctOpen');
     if (po) po.onclick = function () { lcPct = { pct: '', flat: true, app: false, line: true }; lcEdit = 0; lcAdd = ''; renderLithoCosts(); };
     if (lcPct) renderLcPct();
