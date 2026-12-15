@@ -238,7 +238,7 @@
     <div class="dept" id="deptLabel"></div>
     <div class="header-right">
       <button id="backBtn" style="display:none">&larr; Back</button>
-      <span class="version" id="appVersion">v1.126.0</span>
+      <span class="version" id="appVersion">v1.127.0</span>
     </div>
   </header>
   <div class="tabbar" id="tabbar">
@@ -5929,9 +5929,9 @@
       else if (LC_SETUP_NAMES[n] || /\(PER [A-Z]+\)$/.test(n) || /^SET ?UP /.test(n)) setup.push(r);
       else other.push(r);
     });
-    var wide = function (text, cls) { out.push('<tr><td colspan="6" class="' + cls + '">' + esc(text == null ? '' : text) + '</td></tr>'); };   // centered across the page
+    var wide = function (text, cls) { out.push('<tr><td colspan="6" class="' + cls + '">' + esc(text == null ? '' : text) + '</td></tr>'); };   // the month title, centered across the page
     wide(heading, 'b t14 c');
-    wide(title, 'b t12 c');
+    row([[title, 'b t12 nw']]);
     blank();
     other.forEach(function (r) { priceRow(r.item, '', r.totalCost); });
     var printList = function (head, list) {

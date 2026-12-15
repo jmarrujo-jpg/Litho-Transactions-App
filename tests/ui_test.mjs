@@ -2380,7 +2380,7 @@ const base = {
   const at = (a) => topTxt.findIndex((r) => r[0] === a);
   ok('print: one sheet printed', (await page.evaluate(() => window.__prints.length)) === 1);
   ok('print: one table for the top, one for each size, each kept on one page', sh.secs.length === 2 && sh.tables === 2 && /\.lcsec \{ break-inside: avoid; page-break-inside: avoid/.test(sh.css), sh.secs.length);
-  ok('print: "March 2026 Litho Costs", the specialty line under it, then each price once (yellow)', topTxt[0][0] === 'March 2026 Litho Costs' && /t14/.test(top[0][0]) && /\bc\b/.test(top[0][0]) && /\bc\b/.test(top[1][0]) && top[0].length === 1
+  ok('print: "March 2026 Litho Costs", the specialty line under it, then each price once (yellow)', topTxt[0][0] === 'March 2026 Litho Costs' && /t14/.test(top[0][0]) && /\bc\b/.test(top[0][0]) && top[0].length === 1 && !/\bc\b/.test(top[1][0]) && top[1].length === 6
     && topTxt[1][0] === 'SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39'
     && JSON.stringify(topTxt[3]) === JSON.stringify(['SIZE', '', '$11.20', '', '', '']) && /\by\b/.test(top[3][2]), top.slice(0, 4));
   ok('print: no "cost increase" or % anywhere', !topTxt.some((r) => r.some((c) => /increase|%/.test(c))));
