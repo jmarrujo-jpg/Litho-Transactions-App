@@ -2349,6 +2349,58 @@ const base = {
   await page.close();
 }
 
+// ---- 51b. Litho Costs: Print price sheet, laid out like the Litho Costs tab
+{ const flat = (row, item, totalCost) => ({ row, group: 'Specialty / Low Volume / Setup', sub: '', bbph: '', item, chemCode: '', appCost: 0, lineCost: 0, totalCost });
+  const rows = [
+    { row: 2, group: '603X408', sub: '5-OUT', bbph: 65.592, item: 'FULL ENAMEL BPANI', chemCode: '31S46AM / 9372535', appCost: 11.8, lineCost: 12.88, totalCost: 24.68 },
+    { row: 3, group: '603X408', sub: '5-OUT', bbph: 65.592, item: 'INSIDE OLEO BPA NON INTENT (DO NOT USE)', chemCode: '', appCost: 5.6, lineCost: 6.44, totalCost: 12.04 },
+    flat(4, 'SIZE', 11.2), flat(5, 'ENAMEL ONE SIDE', 18.12), flat(6, 'WHITE BASE COAT', 26.6), flat(7, 'WAX ONLY', 7.68),
+    flat(8, 'LITHO PRINT TWO COLOR - ONE', 20.68), flat(9, 'LITHO PRINT TWO COLOR - TWO', 20.68),
+    flat(10, 'SET UP CHARGE FOR COATING (per hour)', 422.26), flat(11, 'SET UP TWO COLOR PRESS (per pass)', 1152.97),
+    flat(12, 'ADDITIONAL CHARGE - SMALL QTY (per print)', 355.44)];
+  const { page, calls } = await boot(Object.assign({}, base, { getRateTable: () => R({ rows, flatGroup: 'Specialty / Low Volume / Setup' }) }));
+  await page.evaluate(() => { window.__prints = []; window.print = () => window.__prints.push(document.getElementById('printArea').innerHTML); try { localStorage.removeItem('cscLcPrint'); localStorage.removeItem('cscLcLastPct'); } catch (e) {} });
+  await page.click('#tileLitho'); await page.click('#tileLithoCosts'); await page.waitForSelector('#lcPrintOpen');
+  await page.click('#lcPrintOpen'); await page.waitForSelector('#lcPrGo');
+  const yr = String(new Date().getFullYear());
+  ok('print: the titles start as on the tab, with this year', (await page.inputValue('#lcPrTitle')) === yr + ' SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39' && (await page.inputValue('#lcPrHv')) === 'HIGH VOLUME CANS LITHO 200.00HR.');
+  await page.click('#lcPrGo'); await page.waitForTimeout(100);
+  const grid = async () => page.evaluate(() => {
+    const t = document.createElement('div'); t.innerHTML = window.__prints[window.__prints.length - 1];
+    return Array.prototype.map.call(t.querySelectorAll('tr'), (tr) => Array.prototype.map.call(tr.children, (td) => td.textContent + (td.className ? '{' + td.className + '}' : '')));
+  });
+  let g = await grid();
+  const txt = (r) => (r || []).map((c) => c.replace(/\{.*\}$/, ''));
+  ok('print: one sheet printed', (await page.evaluate(() => window.__prints.length)) === 1);
+  ok('print: row 1 is the title, row 3 the first price: price (yellow), increase $0.00, new price', txt(g[0])[0] === yr + ' SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39'
+    && JSON.stringify(txt(g[2]).slice(0, 5)) === JSON.stringify(['SIZE', '', '$11.20', '$0.00', '$11.20']) && /\by\b/.test(g[2][2]), g.slice(0, 4));
+  ok('print: "cost increase of 0.00%" in red beside rows 4-6', txt(g[3])[5] === 'cost increase ' && txt(g[4])[5] === 'of' && txt(g[5])[5] === '0.00%' && /rd/.test(g[5][5]), g.slice(3, 6));
+  const flatTxt = g.map(txt);
+  const at = (a) => flatTxt.findIndex((r) => r[0] === a);
+  ok('print: the two-color list under its heading, ONE/TWO in column B', at('LITHO PRINTS TWO COLOR ') > 0 && JSON.stringify(flatTxt[at('LITHO PRINTS TWO COLOR ') + 1].slice(1, 5)) === JSON.stringify(['ONE', '$20.68', '$0.00', '$20.68']), flatTxt);
+  ok('print: set-up charge as on the tab (price, Per Hour, new price)', JSON.stringify(flatTxt[at('SET UP CHARGE FOR COATING')].slice(1, 5)) === JSON.stringify(['$422.26', 'Per Hour', '', '$422.26']));
+  ok('print: PER PASS in column B, the long name as on the tab', flatTxt[at('SET UP TWO COLOR PRESS')][1] === 'PER PASS' && flatTxt[at('SET UP TWO COLOR PRESS')][2] === '$1,152.97' && at('ADDITIONAL CHARGE PER PRT. FOR SMALL QUANTITY JOBS') > 0);
+  const hv = at('HIGH VOLUME CANS LITHO 200.00HR.');
+  ok('print: the column headings (green)', hv > 0 && txt(g[hv])[2] === 'APPLICATION COST' && txt(g[hv])[3] === 'LINE COST' && txt(g[hv])[5] === 'TOTAL COST' && /gh/.test(g[hv][2]));
+  const sz = flatTxt.findIndex((r) => /^603X408 +65\.592 BB PER HOUR +5-OUT$/.test(r[0]));
+  ok('print: each size with BB per hour and -OUT, then its coatings: orange / blue / green', sz > hv && JSON.stringify(flatTxt[sz + 1]) === JSON.stringify(['FULL ENAMEL BPANI', '31S46AM / 9372535', '$11.80', '$12.88', '', '$24.68'])
+    && /\bo\b/.test(g[sz + 1][2]) && /\bbl\b/.test(g[sz + 1][3]) && /\bg\b/.test(g[sz + 1][5]), flatTxt.slice(sz, sz + 3));
+  ok('print: DO NOT USE goes in the chem code column', flatTxt[sz + 2][0].trim() === 'INSIDE OLEO BPA NON INTENT' && flatTxt[sz + 2][1] === 'DO NOT USE', flatTxt[sz + 2]);
+  ok('print: no side notes', !flatTxt.some((r) => r.some((c) => /FORMULA/.test(c))));
+  // after a 12% raise: the price before it, the increase, the new price
+  await page.click('#lcPrintOpen'); await page.waitForSelector('#lcPrGo');
+  await page.fill('#lcPrTitle', '2027 SPECIALTY AND LOW VOLUME CANS'); await page.fill('#lcPrPct', '12'); await page.click('#lcPrGo'); await page.waitForTimeout(100);
+  g = await grid();
+  ok('print 12%: $11.20 now = $10.00 before + $1.20', JSON.stringify(txt(g[2]).slice(0, 5)) === JSON.stringify(['SIZE', '', '$10.00', '$1.20', '$11.20']) && txt(g[5])[5] === '12.00%', g.slice(2, 6));
+  ok('print 12%: the size prices are the prices as they are', JSON.stringify(txt(g[sz + 1]).slice(2)) === JSON.stringify(['$11.80', '$12.88', '', '$24.68']));
+  await page.click('#lcPrintOpen'); await page.waitForSelector('#lcPrGo');
+  ok('print: the titles are remembered (year kept current)', (await page.inputValue('#lcPrTitle')) === yr + ' SPECIALTY AND LOW VOLUME CANS');
+  await page.fill('#lcPrPct', 'abc'); await page.click('#lcPrGo'); await page.waitForTimeout(80);
+  ok('print: a percentage that isn\'t a number is refused', (await page.evaluate(() => window.__prints.length)) === 2 && /as a number/.test(await page.textContent('#toast')));
+  ok('print: no page errors', !calls.some((c) => c.fn === '__pageerror'), calls.filter((c) => c.fn === '__pageerror'));
+  await page.close();
+}
+
 // ---- Double Seamer: Metal Lines -> Body Maker / Double Seamer; scan code + date per pallet
 { let saved = [], nid = 0;
   const { page, calls } = await boot(Object.assign({}, base, {
