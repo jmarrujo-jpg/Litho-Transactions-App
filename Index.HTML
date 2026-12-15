@@ -238,7 +238,7 @@
     <div class="dept" id="deptLabel"></div>
     <div class="header-right">
       <button id="backBtn" style="display:none">&larr; Back</button>
-      <span class="version" id="appVersion">v1.122.0</span>
+      <span class="version" id="appVersion">v1.123.0</span>
     </div>
   </header>
   <div class="tabbar" id="tabbar">
@@ -5567,7 +5567,7 @@
   // it's coated, so a new price is only for coatings applied from now on.
   var lcData = null, lcSize = 'all', lcSearch = '', lcEdit = 0, lcAdd = '', lcAddPasses = 1;
   var lcPct = null;   // the percentage tool: { pct, flat, app, line } while open
-  var lcPrint = null; // the Print price sheet panel: { title, hv, pct } while open
+  var lcPrint = null; // the Print price sheet panel: { title, hv } while open
   var lcHist = null;  // Past prices: { log, since, date, open } — date set = the table shows the prices on that day
   function lcMoney(n) { return '$' + (Number(n) || 0).toFixed(2); }
   function openLithoCosts() {
@@ -5838,18 +5838,16 @@
   }
   // The set-up charge for coating (per hour), from the specialty list: a size's Line cost for one
   // pass is this ÷ its BB per hour.
-  // ---- Print price sheet: the prices laid out like the Litho Costs tab ----
-  // Columns A–F as on the tab: the specialty / print / set-up prices with the price, the increase
-  // and the new price; then each size with Application (orange), Line (blue) and Total (green).
-  // The side notes are left off. "Cost increase %" (0 = the tab as it is now) splits each top price
-  // into the price before the raise and the increase. Prints the prices shown (today's, or a past date).
+  // ---- Print price sheet: today's prices laid out like the Litho Costs tab ----
+  // Columns A–F as on the tab: the specialty / print / set-up prices (price in yellow); then each
+  // size with Application (orange), Line (blue) and Total (green). The side notes are left off.
+  // Each table is kept on one page. Prints the prices shown (today's, or a past date).
   function lcPrintSaved() {
     var d = {};
     try { d = JSON.parse(localStorage.getItem('cscLcPrint') || '{}') || {}; } catch (e) { d = {}; }
     var y = String(new Date().getFullYear());
-    var last = ''; try { last = localStorage.getItem('cscLcLastPct') || ''; } catch (e) {}
     return { title: d.title ? String(d.title).replace(/^\d{4}/, y) : y + ' SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39',
-      hv: d.hv || 'HIGH VOLUME CANS LITHO 200.00HR.', pct: last };
+      hv: d.hv || 'HIGH VOLUME CANS LITHO 200.00HR.' };
   }
   function lcPrintPanelHtml() {
     var o = lcPrint;
@@ -5860,10 +5858,6 @@
         : L('Prints today\'s prices, laid out like the Litho Costs tab.', 'Imprime los precios de hoy, como la pestaña Litho Costs.')) + '</div>' +
       '<div class="field"><label>' + esc(L('Title at the top', 'Título de arriba')) + '</label><input id="lcPrTitle" autocomplete="off" value="' + esc(o.title) + '"></div>' +
       '<div class="field"><label>' + esc(L('Title over the sizes', 'Título sobre los tamaños')) + '</label><input id="lcPrHv" autocomplete="off" value="' + esc(o.hv) + '"></div>' +
-      '<div class="field" style="max-width:260px"><label>' + esc(L('Cost increase to show', 'Aumento a mostrar')) + '</label>' +
-        '<div style="display:flex;align-items:center;gap:6px"><input id="lcPrPct" inputmode="decimal" autocomplete="off" value="' + esc(o.pct) + '" placeholder="0" style="font-size:20px;text-align:right"><b style="font-size:20px">%</b></div></div>' +
-      '<div class="sub" style="margin-bottom:8px">' + esc(L('0% prints it like the tab is now (increase $0.00). After a raise, enter that percentage to show the price before it, the increase and the new price.',
-        '0% lo imprime como está la pestaña ahora. Después de un aumento, escriba ese porcentaje para mostrar el precio anterior, el aumento y el precio nuevo.')) + '</div>' +
       '<div class="row" style="gap:8px"><button class="btn secondary" id="lcPrCancel">' + esc(L('Cancel', 'Cancelar')) + '</button>' +
       '<button class="btn success" id="lcPrGo" style="flex:1">🖨 ' + esc(L('Print', 'Imprimir')) + '</button></div></div>';
   }
@@ -5872,17 +5866,11 @@
     if (open) open.onclick = function () { lcPrint = lcPrintSaved(); lcPct = null; renderLithoCosts(); };
     var go = document.getElementById('lcPrGo');
     if (!go) return;
-    var read = function () {
-      lcPrint.title = document.getElementById('lcPrTitle').value; lcPrint.hv = document.getElementById('lcPrHv').value;
-      lcPrint.pct = String(document.getElementById('lcPrPct').value || '').replace(/[%\s]/g, '');
-    };
     document.getElementById('lcPrCancel').onclick = function () { lcPrint = null; renderLithoCosts(); };
     go.onclick = function () {
-      read();
-      var pct = lcPrint.pct === '' ? 0 : Number(lcPrint.pct);
-      if (!isFinite(pct) || pct <= -100) { toast(L('Enter the increase as a number, e.g. 12', 'Escriba el aumento como número, p. ej. 12')); return; }
+      lcPrint.title = document.getElementById('lcPrTitle').value; lcPrint.hv = document.getElementById('lcPrHv').value;
       try { localStorage.setItem('cscLcPrint', JSON.stringify({ title: lcPrint.title, hv: lcPrint.hv })); } catch (e) {}
-      document.getElementById('printArea').innerHTML = lcPrintSheetHtml(lcRows(), lcData.flatGroup, lcPrint.title, lcPrint.hv, pct);
+      document.getElementById('printArea').innerHTML = lcPrintSheetHtml(lcRows(), lcData.flatGroup, lcPrint.title, lcPrint.hv);
       window.print();
       lcPrint = null; renderLithoCosts();
     };
@@ -5892,26 +5880,19 @@
     'SMALL QUANTITY PRINT JOB (PER PASS)': ['SMALL QUANTITY PRINT JOBS', 'PER PASS'],
     'ADDITIONAL CHARGE - SMALL QTY (PER PRINT)': ['ADDITIONAL CHARGE PER PRT. FOR SMALL QUANTITY JOBS', '']
   };
-  function lcPrintSheetHtml(rows, flatGroup, title, hv, pct) {
-    var f = 1 + (Number(pct) || 0) / 100;
+  function lcPrintSheetHtml(rows, flatGroup, title, hv) {
     var m = function (n) { return '$' + (Number(n) || 0).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ','); };
-    var cell = function (v, cls) { return '<td' + (cls ? ' class="' + cls + '"' : '') + '>' + (v == null ? '' : esc(v)) + '</td>'; };
-    var out = [];
+    var sections = [], out = [];
     var row = function (cells, cls) {   // cells: [A, B, C, D, E, F] as [text, class]
       var h = '';
-      for (var i = 0; i < 6; i++) { var c = cells[i] || ['', '']; h += cell(c[0], c[1]); }
+      for (var i = 0; i < 6; i++) { var c = cells[i] || ['', '']; h += '<td' + (c[1] ? ' class="' + c[1] + '"' : '') + '>' + esc(c[0] == null ? '' : c[0]) + '</td>'; }
       out.push('<tr' + (cls ? ' class="' + cls + '"' : '') + '>' + h + '</tr>');
     };
     var blank = function () { row([]); };
-    var split = function (now) { var before = Math.round(now / f * 100) / 100; return [before, Math.round((now - before) * 100) / 100, now]; };
-    var red = [['cost increase ', 'rd c'], ['of', 'rd c'], [(Number(pct) || 0).toFixed(2) + '%', 'rd c']];
-    var priceRow = function (a, b, now, bCls) {
-      var p = split(now), extra = out.length >= 3 && red.length ? red.shift() : ['', ''];
-      row([Array.isArray(a) ? a : [a, 'b'], [b, bCls || ''], [m(p[0]), 'b r y'], [m(p[1]), 'r'], [m(p[2]), 'r'], extra]);
-    };
-    var flat = rows.filter(function (r) { return r.group === flatGroup; });
+    var endSection = function () { if (out.length) sections.push(out); out = []; };   // one table, kept on one page
+    var priceRow = function (a, b, price, bCls) { row([Array.isArray(a) ? a : [a, 'b'], [b, bCls || ''], [m(price), 'b r y']]); };
     var single = [], two = [], setup = [], other = [];
-    flat.forEach(function (r) {
+    rows.filter(function (r) { return r.group === flatGroup; }).forEach(function (r) {
       var n = String(r.item || '').toUpperCase().trim();
       if (/^LITHO PRINT SINGLE COLOR - /.test(n)) single.push(r);
       else if (/^LITHO PRINT TWO COLOR - /.test(n)) two.push(r);
@@ -5921,7 +5902,6 @@
     row([[title, 'b t12 nw']]);
     blank();
     other.forEach(function (r) { priceRow(r.item, '', r.totalCost); });
-    while (red.length && out.length >= 3) { row([['', ''], ['', ''], ['', ''], ['', ''], ['', ''], red.shift()]); }
     var printList = function (head, list) {
       if (!list.length) return;
       blank();
@@ -5935,11 +5915,10 @@
       var mm = /^(.*?)\s*\((PER [A-Z]+)\)$/.exec(n);
       var a = known ? known[0] : (mm ? mm[1] : n), b = known ? known[1] : (mm ? mm[2] : '');
       if (a.length > 34) a = [a, 'b sm nw'];
-      if (b === 'setup') row([Array.isArray(a) ? a : [a, 'b nw'], [m(r.totalCost), 'b r'], ['Per Hour', ''], ['', ''], [m(r.totalCost), 'r']]);
+      if (b === 'setup') row([Array.isArray(a) ? a : [a, 'b nw'], [m(r.totalCost), 'b r'], ['Per Hour', '']]);
       else priceRow(a, b, r.totalCost, 'b');
     });
-    blank(); blank();
-    row([[hv, 'b t12 nw'], ['', ''], ['APPLICATION COST', 'b c gh hd'], ['LINE COST', 'b c gh hd'], ['', 'gh'], ['TOTAL COST', 'b c gh hd']]);
+    endSection();
     var blocks = [], by = {};
     rows.forEach(function (r) {
       if (r.group === flatGroup) return;
@@ -5947,31 +5926,39 @@
       if (!by[k]) { by[k] = { group: r.group, sub: r.sub, bbph: r.bbph, rows: [] }; blocks.push(by[k]); }
       by[k].rows.push(r);
     });
-    blocks.forEach(function (bk) {
-      blank();
+    blocks.forEach(function (bk, i) {
+      if (i === 0) {   // the high volume heading stays with the first size
+        row([[hv, 'b t12 nw'], ['', ''], ['APPLICATION COST', 'b c gh hd'], ['LINE COST', 'b c gh hd'], ['', 'gh'], ['TOTAL COST', 'b c gh hd']]);
+        blank();
+      }
       row([[bk.group + (bk.bbph ? '    ' + bk.bbph + ' BB PER HOUR' : '') + (bk.sub ? '    ' + bk.sub : ''), 'b t12 nw']], 'ul');
       bk.rows.forEach(function (r) {
         var name = String(r.item || ''), code = String(r.chemCode || '');
         if (/\(DO NOT USE\)/i.test(name)) { name = name.replace(/\s*\(DO NOT USE\)\s*/i, ' '); code = code || 'DO NOT USE'; }
         row([[name, 'b'], [code, ''], [m(r.appCost), 'b r o'], [m(r.lineCost), 'b r bl'], ['', 'bl'], [m(r.totalCost), 'b r g']]);
       });
+      endSection();
     });
+    var T = '#printArea table.lcs';
     var css = '<style>@media print {' +
       '@page { size: letter portrait; margin: 0.5in; }' +
       'html, body { background: #fff !important; }' +
-      '#printArea table.lcs { width: 7.38in; border-collapse: collapse; table-layout: fixed; font-family: Arial, Helvetica, sans-serif; }' +
-      '#printArea table.lcs td { font-size: 10pt; border: 0; padding: 1px 3px; height: 13pt; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: clip;' +
+      '#printArea .lcsec { break-inside: avoid; page-break-inside: avoid; margin-bottom: 13pt; }' +
+      '#printArea .lcsec.gap { margin-bottom: 26pt; }' +
+      T + ' { width: 7.38in; border-collapse: collapse; table-layout: fixed; font-family: Arial, Helvetica, sans-serif; }' +
+      T + ' td { font-size: 10pt; border: 0; padding: 1px 3px; height: 13pt; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: clip;' +
         ' color: #000; -webkit-print-color-adjust: exact; print-color-adjust: exact; }' +
-      '#printArea table.lcs td.nw { overflow: visible; }' +
-      '#printArea table.lcs td.b { font-weight: bold; } #printArea table.lcs td.r { text-align: right; } #printArea table.lcs td.c { text-align: center; }' +
-      '#printArea table.lcs td.t12 { font-size: 12pt; } #printArea table.lcs td.sm { font-size: 8pt; } #printArea table.lcs td.hd { font-size: 8pt; white-space: normal; line-height: 1.1; }' +
-      '#printArea table.lcs td.y { background: #ffff99; } #printArea table.lcs td.o { background: #ffcc00; } #printArea table.lcs td.bl { background: #00ccff; }' +
-      '#printArea table.lcs td.g { background: #00ff00; } #printArea table.lcs td.gh { background: #99cc00; } #printArea table.lcs td.rd { color: #ff0000; }' +
-      '#printArea table.lcs tr.ul td { border-bottom: 0.75pt solid #000; }' +
-      '#printArea table.lcs tr { break-inside: avoid; page-break-inside: avoid; }' +
+      T + ' td.nw { overflow: visible; }' +
+      T + ' td.b { font-weight: bold; } ' + T + ' td.r { text-align: right; } ' + T + ' td.c { text-align: center; }' +
+      T + ' td.t12 { font-size: 12pt; } ' + T + ' td.sm { font-size: 8pt; } ' + T + ' td.hd { font-size: 8pt; white-space: normal; line-height: 1.1; }' +
+      T + ' td.y { background: #ffff99; } ' + T + ' td.o { background: #ffcc00; } ' + T + ' td.bl { background: #00ccff; }' +
+      T + ' td.g { background: #00ff00; } ' + T + ' td.gh { background: #99cc00; }' +
+      T + ' tr.ul td { border-bottom: 0.75pt solid #000; }' +
       '}</style>';
-    return css + '<table class="lcs"><colgroup><col style="width:2.5in"><col style="width:1.36in"><col style="width:0.88in"><col style="width:0.88in"><col style="width:0.88in"><col style="width:0.88in"></colgroup>' +
-      '<tbody>' + out.join('') + '</tbody></table>';
+    var cols = '<colgroup><col style="width:2.5in"><col style="width:1.36in"><col style="width:0.88in"><col style="width:0.88in"><col style="width:0.88in"><col style="width:0.88in"></colgroup>';
+    return css + sections.map(function (sec, i) {
+      return '<div class="lcsec' + (i === 0 ? ' gap' : '') + '"><table class="lcs">' + cols + '<tbody>' + sec.join('') + '</tbody></table></div>';
+    }).join('');
   }
   function lcSetupRow() { return lcData.rows.filter(function (r) { return r.group === lcData.flatGroup && /SET ?UP CHARGE FOR COATING/i.test(r.item); })[0] || null; }
   function lcHowHtml() {
@@ -6076,7 +6063,6 @@
           apply.disabled = true; apply.textContent = L('Saving…', 'Guardando…');
           runMutation('saveRates', [changes, lastOperator, newOpId()], function (res) {
             toast(L((res && res.rows) + ' prices changed', (res && res.rows) + ' precios cambiados'));
-            if (Number(pct) > 0 && o.flat) { try { localStorage.setItem('cscLcLastPct', String(Number(pct))); } catch (e) {} }
             lcPct = null; lcHist = null; loadRateData(); lcLoad();
           }, function (err) { apply.disabled = false; renderLcPct(); showModal({ title: L('Not saved', 'No se guardó'), message: err.message, confirmText: 'OK' }); });
         }, L('Change prices', 'Cambiar precios'));

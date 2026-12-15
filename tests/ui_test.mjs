@@ -2359,44 +2359,40 @@ const base = {
     flat(10, 'SET UP CHARGE FOR COATING (per hour)', 422.26), flat(11, 'SET UP TWO COLOR PRESS (per pass)', 1152.97),
     flat(12, 'ADDITIONAL CHARGE - SMALL QTY (per print)', 355.44)];
   const { page, calls } = await boot(Object.assign({}, base, { getRateTable: () => R({ rows, flatGroup: 'Specialty / Low Volume / Setup' }) }));
-  await page.evaluate(() => { window.__prints = []; window.print = () => window.__prints.push(document.getElementById('printArea').innerHTML); try { localStorage.removeItem('cscLcPrint'); localStorage.removeItem('cscLcLastPct'); } catch (e) {} });
+  await page.evaluate(() => { window.__prints = []; window.print = () => window.__prints.push(document.getElementById('printArea').innerHTML); try { localStorage.removeItem('cscLcPrint'); } catch (e) {} });
   await page.click('#tileLitho'); await page.click('#tileLithoCosts'); await page.waitForSelector('#lcPrintOpen');
   await page.click('#lcPrintOpen'); await page.waitForSelector('#lcPrGo');
   const yr = String(new Date().getFullYear());
   ok('print: the titles start as on the tab, with this year', (await page.inputValue('#lcPrTitle')) === yr + ' SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39' && (await page.inputValue('#lcPrHv')) === 'HIGH VOLUME CANS LITHO 200.00HR.');
+  ok('print: no percentage to fill in', !(await page.$('#lcPrPct')));
   await page.click('#lcPrGo'); await page.waitForTimeout(100);
-  const grid = async () => page.evaluate(() => {
+  const sheet = async () => page.evaluate(() => {
     const t = document.createElement('div'); t.innerHTML = window.__prints[window.__prints.length - 1];
-    return Array.prototype.map.call(t.querySelectorAll('tr'), (tr) => Array.prototype.map.call(tr.children, (td) => td.textContent + (td.className ? '{' + td.className + '}' : '')));
+    const secs = Array.prototype.map.call(t.querySelectorAll('.lcsec'), (sec) => Array.prototype.map.call(sec.querySelectorAll('tr'), (tr) => Array.prototype.map.call(tr.children, (td) => td.textContent + (td.className ? '{' + td.className + '}' : ''))));
+    return { secs, tables: t.querySelectorAll('table').length, css: (t.querySelector('style') || {}).textContent || '' };
   });
-  let g = await grid();
-  const txt = (r) => (r || []).map((c) => c.replace(/\{.*\}$/, ''));
+  const sh = await sheet(), txt = (r) => (r || []).map((c) => c.replace(/\{.*\}$/, ''));
+  const top = sh.secs[0] || [], topTxt = top.map(txt);
+  const at = (a) => topTxt.findIndex((r) => r[0] === a);
   ok('print: one sheet printed', (await page.evaluate(() => window.__prints.length)) === 1);
-  ok('print: row 1 is the title, row 3 the first price: price (yellow), increase $0.00, new price', txt(g[0])[0] === yr + ' SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39'
-    && JSON.stringify(txt(g[2]).slice(0, 5)) === JSON.stringify(['SIZE', '', '$11.20', '$0.00', '$11.20']) && /\by\b/.test(g[2][2]), g.slice(0, 4));
-  ok('print: "cost increase of 0.00%" in red beside rows 4-6', txt(g[3])[5] === 'cost increase ' && txt(g[4])[5] === 'of' && txt(g[5])[5] === '0.00%' && /rd/.test(g[5][5]), g.slice(3, 6));
-  const flatTxt = g.map(txt);
-  const at = (a) => flatTxt.findIndex((r) => r[0] === a);
-  ok('print: the two-color list under its heading, ONE/TWO in column B', at('LITHO PRINTS TWO COLOR ') > 0 && JSON.stringify(flatTxt[at('LITHO PRINTS TWO COLOR ') + 1].slice(1, 5)) === JSON.stringify(['ONE', '$20.68', '$0.00', '$20.68']), flatTxt);
-  ok('print: set-up charge as on the tab (price, Per Hour, new price)', JSON.stringify(flatTxt[at('SET UP CHARGE FOR COATING')].slice(1, 5)) === JSON.stringify(['$422.26', 'Per Hour', '', '$422.26']));
-  ok('print: PER PASS in column B, the long name as on the tab', flatTxt[at('SET UP TWO COLOR PRESS')][1] === 'PER PASS' && flatTxt[at('SET UP TWO COLOR PRESS')][2] === '$1,152.97' && at('ADDITIONAL CHARGE PER PRT. FOR SMALL QUANTITY JOBS') > 0);
-  const hv = at('HIGH VOLUME CANS LITHO 200.00HR.');
-  ok('print: the column headings (green)', hv > 0 && txt(g[hv])[2] === 'APPLICATION COST' && txt(g[hv])[3] === 'LINE COST' && txt(g[hv])[5] === 'TOTAL COST' && /gh/.test(g[hv][2]));
-  const sz = flatTxt.findIndex((r) => /^603X408 +65\.592 BB PER HOUR +5-OUT$/.test(r[0]));
-  ok('print: each size with BB per hour and -OUT, then its coatings: orange / blue / green', sz > hv && JSON.stringify(flatTxt[sz + 1]) === JSON.stringify(['FULL ENAMEL BPANI', '31S46AM / 9372535', '$11.80', '$12.88', '', '$24.68'])
-    && /\bo\b/.test(g[sz + 1][2]) && /\bbl\b/.test(g[sz + 1][3]) && /\bg\b/.test(g[sz + 1][5]), flatTxt.slice(sz, sz + 3));
-  ok('print: DO NOT USE goes in the chem code column', flatTxt[sz + 2][0].trim() === 'INSIDE OLEO BPA NON INTENT' && flatTxt[sz + 2][1] === 'DO NOT USE', flatTxt[sz + 2]);
-  ok('print: no side notes', !flatTxt.some((r) => r.some((c) => /FORMULA/.test(c))));
-  // after a 12% raise: the price before it, the increase, the new price
+  ok('print: one table for the top, one for each size, each kept on one page', sh.secs.length === 2 && sh.tables === 2 && /\.lcsec \{ break-inside: avoid; page-break-inside: avoid/.test(sh.css), sh.secs.length);
+  ok('print: the title, then each price once (yellow), no increase columns', topTxt[0][0] === yr + ' SPECIALTY AND LOW VOLUME CANS  PER HOUR $387.39'
+    && JSON.stringify(topTxt[2]) === JSON.stringify(['SIZE', '', '$11.20', '', '', '']) && /\by\b/.test(top[2][2]), top.slice(0, 4));
+  ok('print: no "cost increase" or % anywhere', !topTxt.some((r) => r.some((c) => /increase|%/.test(c))));
+  ok('print: the two-color list under its heading, ONE/TWO in column B', at('LITHO PRINTS TWO COLOR ') > 0 && JSON.stringify(topTxt[at('LITHO PRINTS TWO COLOR ') + 1].slice(1, 3)) === JSON.stringify(['ONE', '$20.68']), topTxt);
+  ok('print: set-up charge as on the tab (price, Per Hour)', JSON.stringify(topTxt[at('SET UP CHARGE FOR COATING')].slice(1, 3)) === JSON.stringify(['$422.26', 'Per Hour']));
+  ok('print: PER PASS in column B, the long name as on the tab', topTxt[at('SET UP TWO COLOR PRESS')][1] === 'PER PASS' && topTxt[at('SET UP TWO COLOR PRESS')][2] === '$1,152.97' && at('ADDITIONAL CHARGE PER PRT. FOR SMALL QUANTITY JOBS') > 0);
+  const size = sh.secs[1] || [], sizeTxt = size.map(txt);
+  ok('print: the high volume heading (green) stays with the first size', sizeTxt[0][0] === 'HIGH VOLUME CANS LITHO 200.00HR.' && sizeTxt[0][2] === 'APPLICATION COST' && sizeTxt[0][3] === 'LINE COST' && sizeTxt[0][5] === 'TOTAL COST' && /gh/.test(size[0][2]), sizeTxt.slice(0, 2));
+  const sz = sizeTxt.findIndex((r) => /^603X408 +65\.592 BB PER HOUR +5-OUT$/.test(r[0]));
+  ok('print: each size with BB per hour and -OUT, then its coatings: orange / blue / green', sz > 0 && JSON.stringify(sizeTxt[sz + 1]) === JSON.stringify(['FULL ENAMEL BPANI', '31S46AM / 9372535', '$11.80', '$12.88', '', '$24.68'])
+    && /\bo\b/.test(size[sz + 1][2]) && /\bbl\b/.test(size[sz + 1][3]) && /\bg\b/.test(size[sz + 1][5]), sizeTxt);
+  ok('print: DO NOT USE goes in the chem code column', sizeTxt[sz + 2][0].trim() === 'INSIDE OLEO BPA NON INTENT' && sizeTxt[sz + 2][1] === 'DO NOT USE', sizeTxt[sz + 2]);
+  ok('print: no side notes', !sh.secs.some((sec) => sec.some((r) => r.some((c) => /FORMULA/.test(c)))));
   await page.click('#lcPrintOpen'); await page.waitForSelector('#lcPrGo');
-  await page.fill('#lcPrTitle', '2027 SPECIALTY AND LOW VOLUME CANS'); await page.fill('#lcPrPct', '12'); await page.click('#lcPrGo'); await page.waitForTimeout(100);
-  g = await grid();
-  ok('print 12%: $11.20 now = $10.00 before + $1.20', JSON.stringify(txt(g[2]).slice(0, 5)) === JSON.stringify(['SIZE', '', '$10.00', '$1.20', '$11.20']) && txt(g[5])[5] === '12.00%', g.slice(2, 6));
-  ok('print 12%: the size prices are the prices as they are', JSON.stringify(txt(g[sz + 1]).slice(2)) === JSON.stringify(['$11.80', '$12.88', '', '$24.68']));
+  await page.fill('#lcPrTitle', '2027 SPECIALTY AND LOW VOLUME CANS'); await page.click('#lcPrGo'); await page.waitForTimeout(100);
   await page.click('#lcPrintOpen'); await page.waitForSelector('#lcPrGo');
-  ok('print: the titles are remembered (year kept current)', (await page.inputValue('#lcPrTitle')) === yr + ' SPECIALTY AND LOW VOLUME CANS');
-  await page.fill('#lcPrPct', 'abc'); await page.click('#lcPrGo'); await page.waitForTimeout(80);
-  ok('print: a percentage that isn\'t a number is refused', (await page.evaluate(() => window.__prints.length)) === 2 && /as a number/.test(await page.textContent('#toast')));
+  ok('print: the titles are remembered (year kept current)', (await page.inputValue('#lcPrTitle')) === yr + ' SPECIALTY AND LOW VOLUME CANS' && (await page.evaluate(() => window.__prints.length)) === 2);
   ok('print: no page errors', !calls.some((c) => c.fn === '__pageerror'), calls.filter((c) => c.fn === '__pageerror'));
   await page.close();
 }
